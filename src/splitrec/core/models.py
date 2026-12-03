@@ -71,16 +71,37 @@ class MonitorInfo:
 
 @dataclass
 class RecordingProfile:
-    """Quality preset plus optional advanced overrides."""
+    """Quality preset plus comprehensive advanced overrides."""
 
     level: QualityLevel = QualityLevel.STANDARD
-    fps: int | None = None
-    encoder: str = "auto"
-    codec: str = "h264"
+    is_custom: bool = False
+    # Video encoding
+    encoder: str = "auto"  # auto | h264_nvenc | h264_qsv | h264_amf | libx264 | ...
+    codec: str = "h264"  # h264 | hevc | av1
+    fps: int | None = None  # None = follow preset level
+    encoder_preset: str | None = None  # fastest | fast | balanced | quality | best
+    keyframe_interval_sec: int = 2
+    # Rate control
     rate_control: str = "cq"  # cq | vbr | cbr
-    quality_value: int | None = None
-    bitrate_kbps: int | None = None
+    quality_value: int | None = None  # CRF / CQ 0..51 when rate_control == "cq"
+    bitrate_kbps: int | None = None  # target bitrate when vbr | cbr
+    max_bitrate_kbps: int | None = None  # optional maxrate cap when vbr
+    fps_mode: str = "cfr"  # cfr | vfr
+    # Frame & capture
+    output_scale_percent: int = 100  # 100 | 75 | 50 | custom
+    pix_fmt: str = "yuv420p"  # yuv420p | yuv444p
+    capture_backend: str = "ddagrab"  # ddagrab | gfxcapture | gdigrab
     draw_mouse: bool = True
+    flash_border_on_start: bool = True
+    countdown_seconds: int = 0
+    # System audio (MVP)
     record_system_audio: bool = True
+    audio_device: str = "default"
+    audio_sample_rate: int = 48000
+    audio_channels: int = 2
     audio_bitrate_kbps: int = 192
-    container: str = "mp4"
+    # Output files
+    container: str = "mp4"  # mp4 | mkv | mov
+    filename_template: str = "{date}_{time}_{name}"
+    create_session_subfolder: bool = True
+    min_free_disk_gb: float = 2.0

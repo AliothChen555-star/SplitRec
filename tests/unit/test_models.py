@@ -38,7 +38,10 @@ def test_default_profile_matches_spec():
     p = RecordingProfile()
     assert p.level == QualityLevel.STANDARD
     assert p.record_system_audio is True
+    assert p.flash_border_on_start is True
     assert p.container == "mp4"
+    assert p.audio_sample_rate == 48000
+    assert p.keyframe_interval_sec == 2
 
 
 def test_core_does_not_import_qt():
