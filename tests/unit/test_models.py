@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-import sys
+import ast
+from pathlib import Path
 
 import pytest
 
@@ -45,4 +46,12 @@ def test_default_profile_matches_spec():
 
 
 def test_core_does_not_import_qt():
-    assert "PySide6" not in sys.modules
+    core_dir = Path(__file__).resolve().parents[2] / "src" / "splitrec" / "core"
+    for py_file in core_dir.glob("*.py"):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith("PySide6"), f"{py_file} imports {alias.name}"
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                assert not node.module.startswith("PySide6"), f"{py_file} imports {node.module}"

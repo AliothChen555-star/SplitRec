@@ -161,8 +161,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if hasattr(args, "func"):
         return int(args.func(args))
-    parser.print_help()
-    return 0
+    from splitrec.app import run_gui
+
+    return run_gui([])
 
 
 if __name__ == "__main__":

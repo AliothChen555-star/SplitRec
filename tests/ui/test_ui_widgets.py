@@ -1,0 +1,164 @@
+"""Offscreen pytest-qt tests for M2 RegionOverlay, M3 MainWindow, and M4 BorderFlash/MiniBar."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtCore import QPoint, QRect, Qt
+from PySide6.QtGui import QColor, QPixmap
+from PySide6.QtWidgets import QComboBox, QLabel, QPushButton, QSpinBox
+
+from splitrec.core.config import AppConfig
+from splitrec.core.models import MonitorInfo, QualityLevel, Region
+from splitrec.platform.win.hotkeys import parse_shortcut
+from splitrec.ui.border_flash import BorderFlashOverlay
+from splitrec.ui.main_window import MainWindow
+from splitrec.ui.mini_bar import MiniBar
+from splitrec.ui.region_overlay import RegionOverlay
+
+
+class FakeScreen:
+    def __init__(self, dpr: float, w: int, h: int) -> None:
+        self._dpr = dpr
+        self._w = w
+        self._h = h
+
+    def devicePixelRatio(self) -> float:
+        return self._dpr
+
+    def geometry(self) -> QRect:
+        return QRect(0, 0, round(self._w / self._dpr), round(self._h / self._dpr))
+
+    def availableGeometry(self) -> QRect:
+        return self.geometry()
+
+    def grabWindow(self, _wid: int) -> QPixmap:
+        pm = QPixmap(self._w, self._h)
+        pm.fill(QColor("#223344"))
+        return pm
+
+
+class FakeScreenProvider:
+    def __init__(self, dpr: float = 1.5, w: int = 1920, h: int = 1080) -> None:
+        self._screen = FakeScreen(dpr, w, h)
+        self._mon = MonitorInfo("fake0", f"显示器 1 · {w}×{h}", w, h, dpr, 0)
+
+    def list_monitors(self) -> list[MonitorInfo]:
+        return [self._mon]
+
+    def find_qscreen(self, _monitor_id: str) -> FakeScreen:
+        return self._screen
+
+
+class NoOpExcluder:
+    def exclude_window(self, _window) -> bool:
+        return True
+
+
+def test_region_overlay_dpr_drag_nudge_and_confirm(qtbot):
+    screen = FakeScreen(dpr=1.5, w=1920, h=1080)
+    ov = RegionOverlay(screen, existing=[Region(100, 100, 200, 160, name="区域1", index=1)])
+    qtbot.addWidget(ov)
+    ov.show()
+
+    with qtbot.waitSignal(ov.confirmed, timeout=2000) as sig:
+        qtbot.mousePress(ov, Qt.MouseButton.LeftButton, pos=QPoint(400, 300))
+        qtbot.mouseMove(ov, QPoint(520, 400))
+        qtbot.mouseRelease(ov, Qt.MouseButton.LeftButton, pos=QPoint(520, 400))
+        qtbot.keyClick(ov, Qt.Key.Key_Right, Qt.KeyboardModifier.ShiftModifier)
+        ov.grab()  # exercise paintEvent + magnifier
+        qtbot.keyClick(ov, Qt.Key.Key_Return)
+
+    regions: list[Region] = sig.args[0]
+    assert len(regions) == 2
+    assert (regions[0].x, regions[0].y, regions[0].w, regions[0].h) == (100, 100, 200, 160)
+    r2 = regions[1]
+    assert (r2.x, r2.y) == (610, 450)  # 400*1.5 + 10, 300*1.5
+    assert r2.w % 2 == 0 and r2.h % 2 == 0 and r2.w >= 128 and r2.h >= 128
+
+
+def test_main_window_templates_quality_and_advanced_custom_flow(qtbot, tmp_path: Path):
+    cfg_path = tmp_path / "config.json"
+    win = MainWindow(
+        config=AppConfig(output_dir=str(tmp_path / "out")),
+        config_path=cfg_path,
+        screen_provider=FakeScreenProvider(),  # type: ignore[arg-type]
+        enable_live_preview=False,
+    )
+    qtbot.addWidget(win)
+    win.show()
+
+    rec_btn = win.findChild(QPushButton, "record_btn")
+    assert rec_btn is not None and not rec_btn.isEnabled()
+
+    # Apply quad split template -> 4 regions, record button enabled
+    win.apply_split_template("quad")
+    assert rec_btn.isEnabled()
+    assert len(win._regions) == 4
+
+    # Edit first region X spinbox -> updates model immediately
+    sp_x = win.findChild(QSpinBox, "region_1_x")
+    assert sp_x is not None
+    sp_x.setValue(24)
+    assert win._regions[0].x == 24
+
+    # Switch to Quality 4 (60fps) -> estimate & hint update
+    q4 = win.findChild(QPushButton, "quality_4")
+    assert q4 is not None
+    qtbot.mouseClick(q4, Qt.MouseButton.LeftButton)
+    hint = win.findChild(QLabel, "quality_hint")
+    assert hint is not None and "60fps" in hint.text()
+    assert win._quality.profile().level == QualityLevel.HIGH
+    assert not win._quality.profile().is_custom
+
+    # Open Advanced panel and change rate control to VBR -> marks custom
+    adv_btn = win.findChild(QPushButton, "advanced_toggle_btn")
+    assert adv_btn is not None
+    qtbot.mouseClick(adv_btn, Qt.MouseButton.LeftButton)
+    rc_cmb = win.findChild(QComboBox, "adv_rate_control")
+    assert rc_cmb is not None
+    rc_cmb.setCurrentIndex(rc_cmb.findData("vbr"))
+    assert win._quality.profile().is_custom is True
+    assert win._quality.profile().rate_control == "vbr"
+
+    # Reset back to preset clears custom flag
+    reset_btn = win.findChild(QPushButton, "advanced_reset_btn")
+    assert reset_btn is not None
+    qtbot.mouseClick(reset_btn, Qt.MouseButton.LeftButton)
+    assert win._quality.profile().is_custom is False
+    assert win._quality.profile().rate_control == "cq"
+
+    # Config persisted to disk
+    assert cfg_path.exists()
+
+
+def test_border_flash_auto_hides_after_brief_flash(qtbot):
+    overlay = BorderFlashOverlay(excluder=NoOpExcluder(), duration_ms=220)  # type: ignore[arg-type]
+    qtbot.addWidget(overlay)
+    overlay.flash(FakeScreen(1.0, 800, 600), [Region(10, 10, 300, 200)])
+    assert overlay.isVisible()
+    overlay.grab()
+    qtbot.waitUntil(lambda: not overlay.isVisible(), timeout=1500)
+
+
+def test_mini_bar_timer_and_signals(qtbot):
+    bar = MiniBar(excluder=NoOpExcluder())  # type: ignore[arg-type]
+    qtbot.addWidget(bar)
+    bar.set_region_count(3)
+    bar.set_elapsed(3661)
+    assert bar.findChild(QLabel, "mini_timer").text() == "01:01:01"  # type: ignore[union-attr]
+    assert "3" in bar.findChild(QLabel, "mini_count").text()  # type: ignore[union-attr]
+
+    with qtbot.waitSignal(bar.peek_borders_requested, timeout=1000):
+        qtbot.mouseClick(bar.findChild(QPushButton, "mini_peek_btn"), Qt.MouseButton.LeftButton)
+    with qtbot.waitSignal(bar.stop_requested, timeout=1000):
+        qtbot.mouseClick(bar.findChild(QPushButton, "mini_stop_btn"), Qt.MouseButton.LeftButton)
+
+
+def test_hotkey_shortcut_parser():
+    assert parse_shortcut("F9") is not None
+    assert parse_shortcut("Ctrl+Shift+A") is not None
+    assert parse_shortcut("") is None
