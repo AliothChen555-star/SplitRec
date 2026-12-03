@@ -498,7 +498,7 @@ SplitRec/
 
 | ID | 任务 | 验收标准 |
 |---|---|---|
-| S1 | 手写 FFmpeg 命令：ddagrab → split → 3 个 crop → 3 个文件 | 3 个文件均可播放；ffprobe 显示**帧数完全一致**、时长差 < 1 帧。**进度**：多路输出图已用 `testsrc2` 验证通过（90/90/90）；真实 ddagrab 部分待你运行 `spikes/s1_ddagrab.ps1` |
+| S1 | 手写 FFmpeg 命令：ddagrab → split → 3 个 crop → 3 个文件 | ✅ **已完成**（用户实测通过：`nvenc_nvenc_x264` 与 `nvenc_qsv_x264` 两组 3 个文件帧数均为 90/90/90，`frame_spread=0`；发现编码器启动延迟导致首帧时长拉长，待在引擎启动/CFR 处理中解决） |
 | S2 | 编码器探测脚本：NVENC/QSV/AMF/x264 试编码 + 并发路数测试 | ✅ **已完成**（`probe_encoders.py`，结果见第 0 节） |
 | S3 | DPI 坐标验证：125%/150% 缩放下框选一个区域，录出的画面与框选一致 | 偏差 0 像素 |
 | S4 | `WDA_EXCLUDEFROMCAPTURE` 窗口是否会出现在 ddagrab 录像中 | 录像中看不到该窗口 |
@@ -634,10 +634,9 @@ macOS（avfoundation → ScreenCaptureKit、VideoToolbox、屏幕录制权限）
 | 4 | 平台 | 先做 Windows；按 2.5 预留跨平台接口，macOS/Linux 列入 M7 |
 | 5 | 分发 | 开源：GPL-3.0-or-later + 固定版本的 GPL 稳定版 FFmpeg（2.6） |
 | 6 | Skill | 现成的直接装（4 个），缺的自建并开源（2 个，MIT） |
+| 7 | GitHub 仓库 | 主仓库：[AliothChen555-star/SplitRec](https://github.com/AliothChen555-star/SplitRec)；Skill 仓库：[AliothChen555-star/desktop-capture-skills](https://github.com/AliothChen555-star/desktop-capture-skills)（均已创建并推送初始提交） |
 
-**还需要你做 / 确认的（不阻塞 M0 开工）**：
-1. 在你自己的终端运行 `spikes\s1_ddagrab.ps1`，把输出贴给我（完成 S1 的真实采集部分）。
-2. 是否在 Antigravity 里注册 `pyside6-mcp` 的 MCP 服务器（见 9.1）。
-3. GitHub 仓库放在哪个账号/组织下；`desktop-capture-skills` 是否作为独立仓库一起开源。
+**待处理小项（不阻塞 M0 开工）**：
+1. 在 Antigravity 的 MCP 设置里正确注册 `pyside6-mcp`（新建服务器，不要填在 Allow 白名单行里，见 9.1）。
 
 下一步：**M0** —— T0 项目骨架 → HTML 原型 → S3–S8 spike。
