@@ -1,0 +1,158 @@
+"""Unit tests for FFmpeg command builder and encoder assignment."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+
+from splitrec.core.encoder_probe import (
+    EncoderCapability,
+    ProbeReport,
+    assign_encoders_for_regions,
+)
+from splitrec.core.ffmpeg_cmd import (
+    LiveAudioInputSpec,
+    build_audio_encode_command,
+    build_recording_command,
+    build_remux_command,
+    format_output_stem,
+    sanitize_filename,
+)
+from splitrec.core.models import QualityLevel, RecordingProfile, Region
+from splitrec.platform.base import CaptureInputSpec
+
+
+def _ddagrab_spec() -> CaptureInputSpec:
+    return CaptureInputSpec(
+        pre_input_args=[],
+        filter_head="ddagrab=output_idx=0:framerate=30:draw_mouse=1,hwdownload,format=bgra",
+    )
+
+
+def test_single_region_avoids_redundant_split():
+    argv = build_recording_command(
+        ffmpeg_path="ffmpeg",
+        capture_spec=_ddagrab_spec(),
+        regions=[Region(0, 0, 1280, 720, name="主画面")],
+        profile=RecordingProfile(),
+        encoders=["h264_nvenc"],
+        output_paths=[Path("out/r1.mkv")],
+    )
+    fc = argv[argv.index("-filter_complex") + 1]
+    assert "split=" not in fc
+    assert "crop=1280:720:0:0,format=nv12[v0]" in fc
+    assert "-progress" in argv and "pipe:1" in argv
+    assert argv[-1] == str(Path("out/r1.mkv"))
+
+
+@pytest.mark.parametrize("count", [2, 4, 8])
+def test_multi_region_builds_split_and_maps_each_output(count: int):
+    regions = [Region(i * 100, 0, 320, 240, index=i + 1) for i in range(count)]
+    encoders = ["h264_nvenc"] * count
+    outputs = [Path(f"out/r{i}.mkv") for i in range(count)]
+    argv = build_recording_command(
+        ffmpeg_path="ffmpeg",
+        capture_spec=_ddagrab_spec(),
+        regions=regions,
+        profile=RecordingProfile(level=QualityLevel.HIGH, output_scale_percent=75),
+        encoders=encoders,
+        output_paths=outputs,
+    )
+    fc = argv[argv.index("-filter_complex") + 1]
+    assert f"split={count}" in fc
+    assert "scale=trunc(iw*75/200)*2:trunc(ih*75/200)*2" in fc
+    for i in range(count):
+        assert f"[v{i}]" in argv
+        assert str(outputs[i]) in argv
+
+
+def test_live_audio_adds_aresample_and_asplit():
+    regions = [Region(0, 0, 640, 360, index=1), Region(640, 0, 640, 360, index=2)]
+    audio = LiveAudioInputSpec(
+        input_args=["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", r"\\.\pipe\splitrec_a"],
+    )
+    argv = build_recording_command(
+        ffmpeg_path="ffmpeg",
+        capture_spec=_ddagrab_spec(),
+        regions=regions,
+        profile=RecordingProfile(),
+        encoders=["libx264", "libx264"],
+        output_paths=[Path("a.mkv"), Path("b.mkv")],
+        audio_input=audio,
+    )
+    fc = argv[argv.index("-filter_complex") + 1]
+    assert "aresample=async=1000:first_pts=0,asplit=2[a0][a1]" in fc
+    assert argv.count("-c:a") == 2
+
+
+def test_odd_region_rejected():
+    with pytest.raises(ValueError, match="odd"):
+        build_recording_command(
+            ffmpeg_path="ffmpeg",
+            capture_spec=_ddagrab_spec(),
+            regions=[Region(0, 0, 641, 360)],
+            profile=RecordingProfile(),
+            encoders=["libx264"],
+            output_paths=[Path("a.mkv")],
+        )
+
+
+def test_encoder_assignment_overflows_past_nvenc_session_limit():
+    report = ProbeReport(
+        ffmpeg_version="test",
+        os_name="Windows",
+        capabilities={
+            "h264_nvenc": EncoderCapability("h264_nvenc", True, True, max_concurrent=3),
+            "h264_qsv": EncoderCapability("h264_qsv", True, True, max_concurrent=2),
+            "libx264": EncoderCapability("libx264", True, False, max_concurrent=0),
+        },
+    )
+    assigned = assign_encoders_for_regions(6, RecordingProfile(), report, os_name="Windows")
+    assert assigned == [
+        "h264_nvenc",
+        "h264_nvenc",
+        "h264_nvenc",
+        "h264_qsv",
+        "h264_qsv",
+        "libx264",
+    ]
+
+
+def test_encoder_assignment_works_on_lgpl_build_without_x264():
+    report = ProbeReport(
+        ffmpeg_version="lgpl",
+        os_name="Windows",
+        capabilities={
+            "h264_nvenc": EncoderCapability("h264_nvenc", False, True, 0, "no gpu"),
+            "libx264": EncoderCapability("libx264", False, False, 0, "not compiled"),
+            "libopenh264": EncoderCapability("libopenh264", True, False, 0),
+        },
+    )
+    assigned = assign_encoders_for_regions(2, RecordingProfile(), report, os_name="Windows")
+    assert assigned == ["libopenh264", "libopenh264"]
+
+
+def test_filename_sanitization_and_remux_commands():
+    assert sanitize_filename('a:b/c*?"<>|') == "a_b_c_"
+    stem = format_output_stem(
+        "{date}_{time}_{name}",
+        Region(0, 0, 640, 360, name="左屏:1", index=1),
+        now=datetime(2026, 12, 3, 21, 15, 0),
+    )
+    assert stem == "2026-12-03_21-15-00_左屏_1"
+
+    enc_cmd = build_audio_encode_command("ffmpeg", Path("a.wav"), Path("a.m4a"))
+    assert "-c:a" in enc_cmd and "aac" in enc_cmd
+
+    remux = build_remux_command(
+        "ffmpeg",
+        Path("r1.mkv"),
+        Path("r1.mp4"),
+        audio_m4a_path=Path("a.m4a"),
+        audio_offset_sec=0.12,
+    )
+    assert "-itsoffset" in remux and "0.120" in remux
+    assert "-movflags" in remux and "+faststart" in remux
+    assert "-c" in remux and "copy" in remux
