@@ -687,3 +687,226 @@ def test_long_audio_track_does_not_stretch_video_duration(tmp_path: Path):
         for a in a_streams:
             a_dur = float(a["duration"])
             assert abs(a_dur - v_dur) <= 0.05, f"{mode}: a_dur={a_dur} vs v_dur={v_dur}"
+
+
+def _make_synthetic_mkv(ffmpeg: str, out_path: Path, duration_sec: float, size: str = "320x240"):
+    subprocess.run(
+        [
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            f"testsrc2=size={size}:rate=30:duration={duration_sec}",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            str(out_path),
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+
+def test_publish_permission_error_preserves_source_mkv_temp_output_and_wav(
+    tmp_path: Path, monkeypatch
+):
+    """Regression P1 (safe publish): PermissionError on publish keeps MKV, verified temp, & WAV."""
+    from splitrec.engine import postprocess as pp_mod
+
+    ff, fp = _locate_tools()
+    src_mkv = tmp_path / "._splitrec_tmp_abc_0.mkv"
+    final_mp4 = tmp_path / "clip.mp4"
+    _make_synthetic_mkv(ff, src_mkv, duration_sec=2.0)
+    wav = _write_test_wav(tmp_path / "audio.wav", seconds=2.0)
+
+    def _deny_rename(_src, _dst):
+        raise PermissionError("Access denied while publishing final MP4")
+
+    monkeypatch.setattr(pp_mod.os, "rename", _deny_rename)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        pp_mod.finalize_session(
+            ffmpeg_path=ff,
+            mkv_paths=[src_mkv],
+            final_paths=[final_mp4],
+            target_container="mp4",
+            audio_tracks=[AudioTrackSpec(wav, "System Audio")],
+        )
+
+    msg = str(exc_info.value)
+    remux_temps = list(tmp_path.glob("._splitrec_remux_*.mp4"))
+    assert len(remux_temps) == 1, "Completed temp remux file should be preserved on publish error!"
+    assert src_mkv.exists(), "Source MKV was deleted before publish succeeded!"
+    assert wav.exists(), "Source WAV was deleted on publish failure!"
+    assert not final_mp4.exists()
+    assert str(src_mkv) in msg
+    assert str(remux_temps[0]) in msg
+    assert str(wav) in msg
+
+    # Verify preserved source MKV and verified temp remux are both readable with all 60 frames.
+    mkv_info = _ffprobe_info(fp, src_mkv)
+    v_mkv = next(s for s in mkv_info["streams"] if s["codec_type"] == "video")
+    assert int(v_mkv["nb_read_frames"]) == 60
+
+    tmp_info = _ffprobe_info(fp, remux_temps[0])
+    v_tmp = next(s for s in tmp_info["streams"] if s["codec_type"] == "video")
+    a_tmp = [s for s in tmp_info["streams"] if s["codec_type"] == "audio"]
+    assert int(v_tmp["nb_read_frames"]) == 60
+    assert len(a_tmp) == 1
+
+
+def test_concurrent_sessions_same_name_both_preserved_on_publish(tmp_path: Path):
+    """Regression P1 (concurrent rename): two sessions pick same path, then stop sequentially."""
+    ff, fp = _locate_tools()
+    fake_probe = ProbeReport(
+        ffmpeg_version="integration",
+        os_name="Windows",
+        capabilities={"libx264": EncoderCapability("libx264", True, False, 0)},
+    )
+    profile = RecordingProfile(
+        record_system_audio=False,
+        container="mp4",
+        filename_template="{name}",
+        create_session_subfolder=False,
+    )
+    eng1 = FfmpegEngine(
+        ffmpeg_path=ff,
+        source_builder=SyntheticCaptureSourceBuilder(duration_sec=1.0),
+        probe_report=fake_probe,
+    )
+    eng2 = FfmpegEngine(
+        ffmpeg_path=ff,
+        source_builder=SyntheticCaptureSourceBuilder(duration_sec=1.0),
+        probe_report=fake_probe,
+    )
+    cfg1 = SessionConfig(
+        monitor=MonitorInfo("mon0", "屏1", 1280, 720, 1.0, 0),
+        regions=[Region(0, 0, 320, 240, name="clip", index=1)],
+        profile=profile,
+        output_dir=tmp_path,
+    )
+    cfg2 = SessionConfig(
+        monitor=MonitorInfo("mon0", "屏1", 1280, 720, 1.0, 0),
+        regions=[Region(0, 0, 640, 360, name="clip", index=1)],
+        profile=profile,
+        output_dir=tmp_path,
+    )
+
+    # Start BOTH sessions before either finishes so both choose tmp_path / "clip.mp4".
+    eng1.start(cfg1)
+    eng2.start(cfg2)
+    assert eng1._final_paths == [tmp_path / "clip.mp4"]
+    assert eng2._final_paths == [tmp_path / "clip.mp4"]
+    assert eng1.wait_until_recording(timeout=10.0)
+    assert eng2.wait_until_recording(timeout=10.0)
+
+    while eng1._proc is not None and eng1._proc.poll() is None:
+        time.sleep(0.05)
+    while eng2._proc is not None and eng2._proc.poll() is None:
+        time.sleep(0.05)
+
+    out1 = eng1.stop()
+    out2 = eng2.stop()
+    assert out1 == [tmp_path / "clip.mp4"]
+    assert out2 == [tmp_path / "clip_2.mp4"]
+
+    v1 = next(s for s in _ffprobe_info(fp, out1[0])["streams"] if s["codec_type"] == "video")
+    v2 = next(s for s in _ffprobe_info(fp, out2[0])["streams"] if s["codec_type"] == "video")
+    assert (v1["width"], v1["height"]) == (320, 240)
+    assert (v2["width"], v2["height"]) == (640, 360)
+
+
+def test_per_region_duration_sync_without_ffprobe_and_aac_reuse(tmp_path: Path, monkeypatch):
+    """Regression P2: missing ffprobe falls back to ffmpeg; 2s & 1s regions match own durations."""
+    from splitrec.engine import postprocess as pp_mod
+
+    ff, fp = _locate_tools()
+    mkv_2s = tmp_path / "._tmp_2s.mkv"
+    mkv_1s = tmp_path / "._tmp_1s.mkv"
+    mkv_1s_b = tmp_path / "._tmp_1s_b.mkv"
+    _make_synthetic_mkv(ff, mkv_2s, duration_sec=2.0, size="320x240")
+    _make_synthetic_mkv(ff, mkv_1s, duration_sec=1.0, size="480x270")
+    _make_synthetic_mkv(ff, mkv_1s_b, duration_sec=1.0, size="640x360")
+    long_wav = _write_test_wav(tmp_path / "long_audio.wav", seconds=4.0)
+
+    # Simulate missing ffprobe so ffmpeg null-decode fallback is exercised!
+    monkeypatch.setattr(pp_mod, "_find_ffprobe", lambda _ff: None)
+
+    encode_calls = 0
+    orig_encode = pp_mod._encode_audio_for_duration
+
+    def _counting_encode(*args, **kwargs):
+        nonlocal encode_calls
+        encode_calls += 1
+        return orig_encode(*args, **kwargs)
+
+    monkeypatch.setattr(pp_mod, "_encode_audio_for_duration", _counting_encode)
+
+    out_2s = tmp_path / "region_2s.mp4"
+    out_1s = tmp_path / "region_1s.mp4"
+    out_1s_b = tmp_path / "region_1s_b.mp4"
+    produced = pp_mod.finalize_session(
+        ffmpeg_path=ff,
+        mkv_paths=[mkv_2s, mkv_1s, mkv_1s_b],
+        final_paths=[out_2s, out_1s, out_1s_b],
+        target_container="mp4",
+        audio_tracks=[AudioTrackSpec(long_wav, "System Audio", offset_sec=0.15)],
+    )
+    assert produced == [out_2s, out_1s, out_1s_b]
+    # 2 unique durations (2.0s and 1.0s) -> AAC encoded only twice across 3 regions!
+    assert encode_calls == 2
+
+    info_2s = _ffprobe_info(fp, out_2s)
+    v2 = next(s for s in info_2s["streams"] if s["codec_type"] == "video")
+    a2 = next(s for s in info_2s["streams"] if s["codec_type"] == "audio")
+    assert int(v2["nb_read_frames"]) == 60
+    assert abs(float(info_2s["format"]["duration"]) - 2.0) <= 0.05
+    assert abs(float(a2["duration"]) - 2.0) <= 0.05
+
+    for out_p in (out_1s, out_1s_b):
+        info_1s = _ffprobe_info(fp, out_p)
+        v1 = next(s for s in info_1s["streams"] if s["codec_type"] == "video")
+        a1 = next(s for s in info_1s["streams"] if s["codec_type"] == "audio")
+        assert int(v1["nb_read_frames"]) == 30
+        assert abs(float(info_1s["format"]["duration"]) - 1.0) <= 0.05
+        assert abs(float(a1["duration"]) - 1.0) <= 0.05
+
+
+def test_probe_failure_preserves_source_mkv_and_wav_with_details(tmp_path: Path, monkeypatch):
+    """Regression P2: if both ffprobe and ffmpeg fallback fail, preserve MKV & WAV and report."""
+    from splitrec.engine import postprocess as pp_mod
+
+    ff, _fp = _locate_tools()
+    src_mkv = tmp_path / "._tmp_src.mkv"
+    _make_synthetic_mkv(ff, src_mkv, duration_sec=1.0)
+    wav = _write_test_wav(tmp_path / "sys.wav", seconds=1.0)
+
+    monkeypatch.setattr(pp_mod, "_find_ffprobe", lambda _ff: None)
+    monkeypatch.setattr(
+        pp_mod,
+        "_probe_duration_ffmpeg",
+        lambda _ff, _p: (None, "simulated ffmpeg probe failure"),
+    )
+
+    with pytest.raises(RuntimeError) as exc_info:
+        pp_mod.finalize_session(
+            ffmpeg_path=ff,
+            mkv_paths=[src_mkv],
+            final_paths=[tmp_path / "out.mp4"],
+            target_container="mp4",
+            audio_tracks=[AudioTrackSpec(wav, "System Audio")],
+        )
+
+    msg = str(exc_info.value)
+    assert "ffprobe not found" in msg
+    assert "simulated ffmpeg probe failure" in msg
+    assert str(src_mkv) in msg
+    assert str(wav) in msg
+    assert src_mkv.exists() and wav.exists()

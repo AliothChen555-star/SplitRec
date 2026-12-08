@@ -199,9 +199,10 @@ def build_audio_encode_command(
     bitrate_kbps: int = 192,
     volume_percent: int = 100,
     trim_start_sec: float = 0.0,
+    delay_start_sec: float = 0.0,
     target_duration_sec: float | None = None,
 ) -> list[str]:
-    """Encode one captured WAV track into AAC M4A with optional gain and duration alignment."""
+    """Encode one captured WAV track into AAC M4A with optional gain, offset, and duration."""
     argv = [
         ffmpeg_path,
         "-hide_banner",
@@ -214,6 +215,8 @@ def build_audio_encode_command(
     argv += ["-i", str(wav_path)]
 
     af_parts: list[str] = []
+    if delay_start_sec >= 0.005:
+        af_parts.append(f"adelay={round(delay_start_sec * 1000)}:all=1")
     if volume_percent != 100:
         gain = max(0.0, volume_percent / 100.0)
         af_parts.append(f"volume={gain:.2f}")
@@ -251,11 +254,17 @@ def build_audio_mix_command(
     trim_start_sec: float = 0.0,
     target_duration_sec: float | None = None,
 ) -> list[str]:
-    """Mix multiple WAV tracks with per-track volume & relative delay into one AAC M4A."""
+    """Mix multiple WAV tracks with per-track volume, offset, and optional video duration."""
     if not tracks:
         raise ValueError("At least one audio track is required for mixing.")
     if len(tracks) == 1:
         t = tracks[0]
+        if target_duration_sec is not None and target_duration_sec > 0:
+            t_trim = max(0.0, -t.offset_sec) if t.offset_sec <= -0.005 else trim_start_sec
+            t_delay = t.offset_sec if t.offset_sec >= 0.005 else 0.0
+        else:
+            t_trim = trim_start_sec
+            t_delay = 0.0
         return build_audio_encode_command(
             ffmpeg_path=ffmpeg_path,
             wav_path=t.wav_path,
@@ -264,21 +273,30 @@ def build_audio_mix_command(
             channels=channels,
             bitrate_kbps=bitrate_kbps,
             volume_percent=t.volume_percent,
-            trim_start_sec=trim_start_sec,
+            trim_start_sec=t_trim,
+            delay_start_sec=t_delay,
             target_duration_sec=target_duration_sec,
         )
 
     argv = [ffmpeg_path, "-hide_banner", "-loglevel", "error", "-y"]
+    align_to_video = target_duration_sec is not None and target_duration_sec > 0
     min_offset = min(t.offset_sec for t in tracks)
     filter_parts: list[str] = []
     mix_labels: list[str] = []
 
     for i, t in enumerate(tracks):
-        argv += ["-i", str(t.wav_path)]
         chain: list[str] = []
-        rel_delay_ms = round((t.offset_sec - min_offset) * 1000)
-        if rel_delay_ms >= 5:
-            chain.append(f"adelay={rel_delay_ms}:all=1")
+        if align_to_video:
+            if t.offset_sec <= -0.005:
+                argv += ["-ss", f"{-t.offset_sec:.3f}"]
+            argv += ["-i", str(t.wav_path)]
+            if t.offset_sec >= 0.005:
+                chain.append(f"adelay={round(t.offset_sec * 1000)}:all=1")
+        else:
+            argv += ["-i", str(t.wav_path)]
+            rel_delay_ms = round((t.offset_sec - min_offset) * 1000)
+            if rel_delay_ms >= 5:
+                chain.append(f"adelay={rel_delay_ms}:all=1")
         gain = max(0.0, t.volume_percent / 100.0)
         chain.append(f"volume={gain:.2f}")
         chain.append(f"aresample={sample_rate}")
@@ -289,10 +307,10 @@ def build_audio_mix_command(
         f"amix=inputs={len(tracks)}:duration=longest:normalize=0",
         "alimiter=limit=0.98",
     ]
-    if trim_start_sec >= 0.005:
+    if not align_to_video and trim_start_sec >= 0.005:
         post_mix.append(f"atrim=start={trim_start_sec:.3f}")
         post_mix.append("asetpts=PTS-STARTPTS")
-    if target_duration_sec is not None and target_duration_sec > 0:
+    if align_to_video:
         post_mix.append("apad")
     filter_parts.append(f"{''.join(mix_labels)}{','.join(post_mix)}[aout]")
 
@@ -302,7 +320,7 @@ def build_audio_mix_command(
         "-map",
         "[aout]",
     ]
-    if target_duration_sec is not None and target_duration_sec > 0:
+    if align_to_video and target_duration_sec is not None:
         argv += ["-t", f"{target_duration_sec:.3f}"]
     argv += [
         "-c:a",

@@ -272,9 +272,10 @@ class FfmpegEngine:
                     for i in range(len(unique_stems))
                 ]
                 self._final_paths = [session_dir / f"{stem}{ext}" for stem in unique_stems]
+                default_log = session_dir / "ffmpeg.log"
                 self._log_path = (
-                    session_dir / "ffmpeg.log"
-                    if config.profile.create_session_subfolder
+                    default_log
+                    if (config.profile.create_session_subfolder and not default_log.exists())
                     else session_dir / f"ffmpeg_{session_tag}.log"
                 )
 

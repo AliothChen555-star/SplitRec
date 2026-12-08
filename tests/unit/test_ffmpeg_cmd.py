@@ -299,3 +299,41 @@ def test_cli_load_layout_preserves_phys_offsets_for_gdigrab(tmp_path: Path):
     spec = WinCaptureSourceBuilder(profile.capture_backend).build_capture(mon, 30, True)
     assert spec.pre_input_args[spec.pre_input_args.index("-offset_x") + 1] == "-640"
     assert spec.pre_input_args[spec.pre_input_args.index("-offset_y") + 1] == "140"
+
+
+def test_audio_encode_and_mix_handle_positive_and_negative_offsets_with_target_duration():
+    enc_pos = build_audio_encode_command(
+        "ffmpeg",
+        Path("a.wav"),
+        Path("a.m4a"),
+        delay_start_sec=0.25,
+        target_duration_sec=2.0,
+    )
+    assert "-af" in enc_pos
+    assert "adelay=250:all=1,apad" in enc_pos[enc_pos.index("-af") + 1]
+    assert enc_pos[enc_pos.index("-t") + 1] == "2.000"
+
+    enc_neg = build_audio_encode_command(
+        "ffmpeg",
+        Path("a.wav"),
+        Path("a.m4a"),
+        trim_start_sec=0.3,
+        target_duration_sec=1.5,
+    )
+    assert enc_neg[enc_neg.index("-ss") + 1] == "0.300"
+    assert enc_neg[enc_neg.index("-t") + 1] == "1.500"
+
+    mix = build_audio_mix_command(
+        "ffmpeg",
+        [
+            AudioTrackSpec(Path("sys.wav"), "System Audio", volume_percent=100, offset_sec=-0.2),
+            AudioTrackSpec(Path("mic.wav"), "Microphone", volume_percent=90, offset_sec=0.15),
+        ],
+        Path("mix.m4a"),
+        target_duration_sec=2.0,
+    )
+    assert mix[mix.index("-ss") + 1] == "0.200"
+    fc = mix[mix.index("-filter_complex") + 1]
+    assert "adelay=150:all=1,volume=0.90" in fc
+    assert ",apad[aout]" in fc
+    assert mix[mix.index("-t") + 1] == "2.000"
