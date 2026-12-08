@@ -311,3 +311,104 @@ def test_cross_monitor_overlay_deduplicates_names_and_stop_is_idempotent(qtbot, 
     if win._stop_thread is not None:
         win._stop_thread.join(timeout=3.0)
     assert stop_calls == 1
+
+
+def test_gui_stop_before_worker_enters_start_never_launches_ffmpeg(
+    qtbot, tmp_path: Path, monkeypatch
+):
+    """Regression P1-2 (GUI): stop before _worker_start enters start() never launches FFmpeg."""
+    import threading
+
+    from splitrec.engine.ffmpeg_engine import FfmpegEngine
+    from splitrec.ui import main_window as mw_mod
+
+    win = MainWindow(
+        config=AppConfig(output_dir=str(tmp_path / "out")),
+        config_path=tmp_path / "config.json",
+        screen_provider=FakeScreenProvider(),  # type: ignore[arg-type]
+        enable_live_preview=False,
+    )
+    qtbot.addWidget(win)
+    win.apply_split_template("lr")
+
+    worker_entered = threading.Event()
+    release_start = threading.Event()
+    popen_called = False
+    orig_start = FfmpegEngine.start
+
+    class _DelayedStartEngine(FfmpegEngine):
+        def start(self, config, max_frames=None):  # type: ignore[override]
+            worker_entered.set()
+            release_start.wait(timeout=5.0)
+            return orig_start(self, config, max_frames=max_frames)
+
+        def _ensure_probe(self, config):  # type: ignore[override]
+            nonlocal popen_called
+            popen_called = True
+            return super()._ensure_probe(config)
+
+    monkeypatch.setattr(mw_mod, "FfmpegEngine", _DelayedStartEngine)
+    win._begin_engine_session()
+    assert worker_entered.wait(timeout=3.0)
+
+    # Stop BEFORE the real engine.start() body runs
+    win.stop_recording()
+    qtbot.waitUntil(
+        lambda: not win._recording and not win._stopping and win._engine is None,
+        timeout=3000,
+    )
+
+    # Now release the worker thread -> start() must see the pre-start cancel and abort!
+    release_start.set()
+    if win._start_thread is not None:
+        win._start_thread.join(timeout=3.0)
+
+    assert not popen_called, "FFmpeg start proceeded after pre-start stop()!"
+    assert list((tmp_path / "out").rglob("*.mp4")) == []
+    assert list((tmp_path / "out").rglob("*.mkv")) == []
+
+
+def test_close_event_waits_for_slow_save_before_closing(qtbot, tmp_path: Path):
+    """Regression P1-3: closing MainWindow during a slow finalize must wait until save finishes."""
+    import threading
+
+    win = MainWindow(
+        config=AppConfig(output_dir=str(tmp_path / "out")),
+        config_path=tmp_path / "config.json",
+        screen_provider=FakeScreenProvider(),  # type: ignore[arg-type]
+        enable_live_preview=False,
+    )
+    qtbot.addWidget(win)
+    win.show()
+
+    save_started = threading.Event()
+    release_save = threading.Event()
+    save_completed = threading.Event()
+
+    class _SlowSaveEngine:
+        _error_notified = False
+
+        def stop(self) -> list[Path]:
+            save_started.set()
+            release_save.wait(timeout=5.0)
+            save_completed.set()
+            return []
+
+    win._recording = True
+    win._stopping = False
+    win._engine = _SlowSaveEngine()  # type: ignore[assignment]
+
+    # User clicks close while recording -> must ignore immediate close and wait for save!
+    win.close()
+    assert save_started.wait(timeout=3.0)
+    assert win.isVisible(), "MainWindow closed before slow save completed!"
+    assert win._stop_thread is not None and win._stop_thread.daemon is False
+    assert not save_completed.is_set()
+
+    # Release slow save -> MainWindow should now finish saving and auto-close!
+    release_save.set()
+    qtbot.waitUntil(lambda: not win.isVisible(), timeout=3000)
+    assert save_completed.is_set()
+    if win._stop_thread is not None:
+        win._stop_thread.join(timeout=3.0)
+    assert not win._stop_thread.is_alive()

@@ -230,9 +230,29 @@
 
 ---
 
+## 2026-12-08 · 二轮代码复审全量修复（3× P1、3× P2）
+
+### 做了什么
+针对 `9f1f195` 的二轮复审报告，彻底修复剩余 **6 个边界与竞态问题** 并逐条补齐自动化回归测试：
+
+| 级别 | 问题 | 修复方式 |
+|---|---|---|
+| **P1-1** | ① 区域名为 `clip` 与 `clip_muxed` 在 MKV+音频封装时，`clip` 的临时输出 `clip_muxed.mkv` 覆盖第二个原片；② 关闭会话子文件夹并使用 `{name}` 模板时，重复录制会覆盖已有 MP4 | ① 引擎录制期改用唯一内部临时文件名 `._splitrec_tmp_<tag>_<i>.mkv`，并将目标最终路径 `final_paths` 显式传入 `finalize_session()`；封装阶段统一先写入唯一临时文件 `._splitrec_remux_<tag>_<i><ext>` 再原子 `replace()`，彻底隔离中间文件与用户文件名；② `deduplicate_output_stems()` 增加 `existing_stems` 参数，自动扫描目标目录已有视频文件避免覆盖旧成片 |
+| **P1-2** | 启动线程尚未进入 `engine.start()` 前用户点停止，停止先返回并清掉引擎引用，随后 `start()` 清空取消标记仍继续启动 FFmpeg | `FfmpegEngine` 新增 `arm()` 方法，由 `MainWindow._begin_engine_session()` 在拉起 `_start_thread` 前同步调用；`stop()` 在锁内设置 `_cancel_requested`，`start()` 进入锁后若检测到已 `arm` 且被取消则直接中止返回，绝不启动 FFmpeg |
+| **P1-3** | 封装超过 15 秒时 `closeEvent` 结束等待并直接退出 Qt，后台 `daemon` 保存线程被强杀导致部分区域停留在临时文件 | ① `_stop_thread` 改为非守护线程（`daemon=False`）；② `MainWindow` 新增 `_close_after_save` 状态，在录制中或封装中关窗时调用 `event.ignore()` 并提示“正在保存视频，完成后将自动退出…”，待 `_on_recording_finished` / `_on_engine_error` 完成后自动安全关窗；③ `stop_recording()` 先恢复显示主窗口再隐藏 `MiniBar`，防止保存期间触发 `lastWindowClosed` 提前退出事件循环 |
+| **P2-1** | FFmpeg 异常退出进入 `ERROR` 后，CLI `record` 调用 `stop()` 得到空列表仍返回退出码 `0` 且无错误输出 | `FfmpegEngine.stop()` 在 `_proc is None` 且状态为 `ERROR` 时抛出带 `_first_error` 的 `RuntimeError`；`__main__.py:_cmd_record` 在 `wait_until_recording()` 失败时不再空等，捕获引擎错误或空输出并打印至 `stderr` 返回退出码 `1` |
+| **P2-2** | CLI `_load_layout()` 读取布局 JSON 时丢弃 `phys_x`、`phys_y`，导致 `gdigrab` 副屏偏移归零 | `_parse_monitor()` 完整读取 `phys_x`/`phys_y`，`_load_layout()` 同步支持区域 `monitor_id`、`filename_template` 与多屏 `monitors` 映射 |
+| **P2-3** | 移除 `-shortest` 后，长音轨（如 4s）与 2s/60 帧视频封装会把成片拉长到 4s，不满足“音画时长差 ≤ 1 帧”验收标准 | `postprocess.py` 新增 `_probe_video_duration()` 通过 `ffprobe` 读取权威视频时长，结合正负 `offset_sec` 计算 `(trim_start_sec, target_duration_sec, mux_offset_sec)`；`build_audio_encode_command` / `build_audio_mix_command` 通过 `-ss` / `atrim` + `apad` + `-t` 将音频严格对齐至视频时长，兼顾“短音轨不截帧”与“长音轨不拉长” |
+
+### 验证结果
+- 新增 9 项回归测试（覆盖 `clip` vs `clip_muxed` MKV+音频防覆盖、无子目录同名模板防覆盖、`arm()`+提前 `stop()` 引擎与离屏 GUI 竞态、慢保存期间关窗不提前退出、CLI 坏滤镜非零退出码、CLI `gdigrab` 负偏移 `phys_x=-640, phys_y=140`、2.0s 视频 + 4.0s 长音轨在 `mixed`/`separate` 下均保持 60 帧且时长误差 ≤ 0.05s）。
+- `ruff check src tests` 0 报错；全套 `pytest` **102/102 通过**；干净隔离 CI 虚拟环境验证 `78/78` 核心单测通过（exit 0）。
+
+---
+
 ## 当前状态与待办
 
-- **已完成**：M0 骨架与原型、M1 多屏/双音源录制引擎与 CLI、M2 截图式框选遮罩、M3 极简主窗口与 5 标签全面高级设置、M4 开录闪亮红框/迷你条/防录入自身/全局热键、混合 DPI 跨屏修复、双通道音频混音与独立多轨、9 项代码审查 P1–P3 修复（**93/93 自动化测试通过**）。
+- **已完成**：M0 骨架与原型、M1 多屏/双音源录制引擎与 CLI、M2 截图式框选遮罩、M3 极简主窗口与 5 标签全面高级设置、M4 开录闪亮红框/迷你条/防录入自身/全局热键、混合 DPI 跨屏修复、双通道音频混音与独立多轨、两轮代码审查全部 15 项 P1–P3 问题修复（**102/102 自动化测试通过**）。
 - **后续计划**：
   - M5 增强：录制暂停/继续（分段无损拼接）、悬停吸附窗口边缘、整屏同步输出开关、录制中途跟随默认音频设备切换；
   - M6 开源发布：锁定发布用稳定版 GPL FFmpeg（`ffmpeg.lock.json`）、打包（PyInstaller/Nuitka + Inno Setup 安装包与便携版 zip）、完善中英 README / 截图 GIF / Release 源码合规附件。

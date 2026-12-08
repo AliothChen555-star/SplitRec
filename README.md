@@ -145,7 +145,7 @@ SplitRec/
 # 代码检查
 uv run --no-project --python 3.12 --with ruff ruff check src tests
 
-# 运行全部单元测试 + FFmpeg 集成测试 + pytest-qt 界面测试（当前 93 项）
+# 运行全部单元测试 + FFmpeg 集成测试 + pytest-qt 界面测试（当前 102 项）
 $env:PYTHONPATH = "src"
 $env:QT_QPA_PLATFORM = "offscreen"
 uv run --no-project --python 3.12 --with pytest --with pytest-qt --with pyside6 --with platformdirs pytest tests/unit tests/integration tests/ui -v

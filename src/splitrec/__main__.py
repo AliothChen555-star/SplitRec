@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import time
 from pathlib import Path
 
@@ -11,7 +12,7 @@ from splitrec import __version__
 from splitrec.core.encoder_probe import probe_encoders
 from splitrec.core.models import MonitorInfo, QualityLevel, RecordingProfile, Region
 from splitrec.core.presets import effective_fps
-from splitrec.engine.base import SessionConfig
+from splitrec.engine.base import EngineState, SessionConfig
 from splitrec.engine.ffmpeg_engine import FfmpegEngine, find_ffmpeg
 from splitrec.platform.win.capture_source import (
     SyntheticCaptureSourceBuilder,
@@ -30,17 +31,25 @@ def _cmd_probe(args: argparse.Namespace) -> int:
     return 0 if report.usable() else 1
 
 
+def _parse_monitor(
+    mon_d: dict[str, object], default_id: str = "primary", idx: int = 0
+) -> MonitorInfo:
+    return MonitorInfo(
+        id=str(mon_d.get("id", default_id)),
+        name=str(mon_d.get("name", f"Monitor {idx + 1}")),
+        width=int(mon_d.get("width", 1920)),  # type: ignore[arg-type]
+        height=int(mon_d.get("height", 1080)),  # type: ignore[arg-type]
+        dpr=float(mon_d.get("dpr", 1.0)),  # type: ignore[arg-type]
+        capture_index=int(mon_d.get("capture_index", idx)),  # type: ignore[arg-type]
+        phys_x=int(mon_d.get("phys_x", 0)),  # type: ignore[arg-type]
+        phys_y=int(mon_d.get("phys_y", 0)),  # type: ignore[arg-type]
+    )
+
+
 def _load_layout(path: Path) -> tuple[MonitorInfo, list[Region], RecordingProfile, Path]:
     data = json.loads(path.read_text(encoding="utf-8-sig"))
     mon_d = data.get("monitor", {})
-    monitor = MonitorInfo(
-        id=mon_d.get("id", "primary"),
-        name=mon_d.get("name", "Monitor 1"),
-        width=int(mon_d.get("width", 1920)),
-        height=int(mon_d.get("height", 1080)),
-        dpr=float(mon_d.get("dpr", 1.0)),
-        capture_index=int(mon_d.get("capture_index", 0)),
-    )
+    monitor = _parse_monitor(mon_d)
     regions = [
         Region(
             x=int(r["x"]),
@@ -50,6 +59,7 @@ def _load_layout(path: Path) -> tuple[MonitorInfo, list[Region], RecordingProfil
             name=str(r.get("name", f"区域{i + 1}")),
             index=i + 1,
             enabled=bool(r.get("enabled", True)),
+            monitor_id=str(r.get("monitor_id", monitor.id)),
         )
         for i, r in enumerate(data["regions"])
     ]
@@ -69,19 +79,41 @@ def _load_layout(path: Path) -> tuple[MonitorInfo, list[Region], RecordingProfil
         capture_backend=str(prof_d.get("capture_backend", "ddagrab")),
         draw_mouse=bool(prof_d.get("draw_mouse", True)),
         record_system_audio=bool(prof_d.get("record_system_audio", True)),
+        record_mic_audio=bool(prof_d.get("record_mic_audio", False)),
         container=str(prof_d.get("container", "mp4")),
+        filename_template=str(prof_d.get("filename_template", "{date}_{time}_{name}")),
         create_session_subfolder=bool(prof_d.get("create_session_subfolder", True)),
     )
     out_dir = Path(data.get("output_dir", "./recordings"))
     return monitor, regions, profile, out_dir
 
 
+def _load_monitors_map(path: Path, primary: MonitorInfo) -> dict[str, MonitorInfo]:
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    monitors_map: dict[str, MonitorInfo] = {primary.id: primary}
+    raw_mons = data.get("monitors")
+    if isinstance(raw_mons, list):
+        for idx, item in enumerate(raw_mons):
+            if isinstance(item, dict):
+                m = _parse_monitor(item, default_id=f"mon{idx}", idx=idx)
+                monitors_map[m.id] = m
+    elif isinstance(raw_mons, dict):
+        for idx, (mid, item) in enumerate(raw_mons.items()):
+            if isinstance(item, dict):
+                m = _parse_monitor(item, default_id=str(mid), idx=idx)
+                monitors_map[m.id] = m
+    return monitors_map
+
+
 def _cmd_record(args: argparse.Namespace) -> int:
-    monitor, regions, profile, out_dir = _load_layout(Path(args.config))
+    cfg_path = Path(args.config)
+    monitor, regions, profile, out_dir = _load_layout(cfg_path)
+    monitors_map = _load_monitors_map(cfg_path, monitor)
     if args.output_dir:
         out_dir = Path(args.output_dir)
     if args.no_audio:
         profile.record_system_audio = False
+        profile.record_mic_audio = False
 
     builder = (
         SyntheticCaptureSourceBuilder(duration_sec=args.seconds)
@@ -101,30 +133,52 @@ def _cmd_record(args: argparse.Namespace) -> int:
             else None
         ),
     )
-    cfg = SessionConfig(monitor=monitor, regions=regions, profile=profile, output_dir=out_dir)
+    cfg = SessionConfig(
+        monitor=monitor,
+        regions=regions,
+        profile=profile,
+        output_dir=out_dir,
+        monitors=monitors_map,
+    )
     fps = effective_fps(profile)
     max_frames = round(args.seconds * fps) if (args.synthetic and args.seconds) else None
 
-    engine.start(cfg, max_frames=max_frames)
     try:
+        engine.start(cfg, max_frames=max_frames)
         if args.seconds:
             if not args.synthetic:
-                engine.wait_until_recording(timeout=10.0)
-                time.sleep(args.seconds)
+                if engine.wait_until_recording(timeout=10.0):
+                    time.sleep(args.seconds)
             else:
                 # Wait for bounded synthetic encode to finish naturally
                 while engine._proc is not None and engine._proc.poll() is None:
                     time.sleep(0.05)
         else:
             print("Recording... press Ctrl+C to stop.")
-            while True:
+            while engine.state in (EngineState.PREPARING, EngineState.RECORDING):
                 time.sleep(0.2)
     except KeyboardInterrupt:
         pass
+    except Exception as exc:  # noqa: BLE001
+        if not args.quiet:
+            print()
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
 
-    outputs = engine.stop()
+    try:
+        outputs = engine.stop()
+    except Exception as exc:  # noqa: BLE001
+        if not args.quiet:
+            print()
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
     if not args.quiet:
         print()
+    if engine.state == EngineState.ERROR or not outputs:
+        err = engine.first_error or "Recording failed: no output files produced."
+        print(f"Error: {err}", file=sys.stderr)
+        return 1
     for p in outputs:
         print(p)
     return 0

@@ -94,6 +94,7 @@ class MainWindow(QMainWindow):
         self._engine: FfmpegEngine | None = None
         self._recording = False
         self._stopping = False
+        self._close_after_save = False
         self._start_thread: threading.Thread | None = None
         self._stop_thread: threading.Thread | None = None
         self._last_saved_dir: Path | None = None
@@ -646,6 +647,7 @@ class MainWindow(QMainWindow):
         self._mini_bar.set_elapsed(0)
 
         engine = self._engine
+        engine.arm()
 
         def _worker_start() -> None:
             try:
@@ -703,8 +705,14 @@ class MainWindow(QMainWindow):
             return
         self._stopping = True
         self._disk_timer.stop()
+        self._lbl_rec_hint.setText(
+            "正在保存视频，完成后将自动退出…" if self._close_after_save else "正在保存视频…"
+        )
+        self._btn_rec.setEnabled(False)
+        # Keep MainWindow visible BEFORE hiding MiniBar so Qt never fires lastWindowClosed mid-save.
+        if not self.isVisible():
+            self._activate_window()
         self._mini_bar.hide()
-        self._lbl_rec_hint.setText("正在保存视频…")
         engine = self._engine
 
         def _worker_stop() -> None:
@@ -715,12 +723,15 @@ class MainWindow(QMainWindow):
                 if not engine._error_notified:
                     self._sig_engine_error.emit(str(exc))
 
-        self._stop_thread = threading.Thread(target=_worker_stop, daemon=True)
+        self._stop_thread = threading.Thread(target=_worker_stop, daemon=False)
         self._stop_thread.start()
 
     def _on_engine_state(self, state: EngineState) -> None:
         if state == EngineState.FINALIZING:
-            self._lbl_rec_hint.setText("正在封装 MP4…")
+            if self._close_after_save:
+                self._lbl_rec_hint.setText("正在保存视频，完成后将自动退出…")
+            else:
+                self._lbl_rec_hint.setText("正在封装 MP4…")
 
     def _on_engine_progress(self, progress: RecordingProgress) -> None:
         self._mini_bar.set_elapsed(progress.elapsed_seconds)
@@ -731,6 +742,10 @@ class MainWindow(QMainWindow):
         self._engine = None
         self._disk_timer.stop()
         self._mini_bar.hide()
+        if self._close_after_save:
+            self._notify("SplitRec 录制出错", message)
+            QTimer.singleShot(0, self.close)
+            return
         self._activate_window()
         self._sync_all_views()
         self._sync_audio_monitor()
@@ -743,6 +758,9 @@ class MainWindow(QMainWindow):
         if outputs:
             self._last_saved_dir = outputs[0].parent
             self._notify("SplitRec", f"已保存 {len(outputs)} 个视频（点击打开文件夹）")
+        if self._close_after_save:
+            QTimer.singleShot(0, self.close)
+            return
         self._activate_window()
         self._sync_all_views()
         if self._enable_live_preview:
@@ -767,11 +785,20 @@ class MainWindow(QMainWindow):
         self._sys_level_monitor.stop()
         self._mic_level_monitor.stop()
         if self._recording and not self._stopping:
+            self._close_after_save = True
             self.stop_recording()
-        if self._start_thread is not None and self._start_thread.is_alive():
-            self._start_thread.join(timeout=15.0)
-        if self._stop_thread is not None and self._stop_thread.is_alive():
-            self._stop_thread.join(timeout=15.0)
+            self._lbl_rec_hint.setText("正在保存视频，完成后将自动退出…")
+            self._btn_rec.setEnabled(False)
+            event.ignore()
+            return
+        if self._stopping or (self._stop_thread is not None and self._stop_thread.is_alive()):
+            self._close_after_save = True
+            self._lbl_rec_hint.setText("正在保存视频，完成后将自动退出…")
+            self._btn_rec.setEnabled(False)
+            event.ignore()
+            if not self._stopping:
+                QTimer.singleShot(50, self.close)
+            return
         for ov in self._border_flashes:
             ov.close()
         self._persist()

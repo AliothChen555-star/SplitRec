@@ -258,3 +258,44 @@ def test_gdigrab_multi_monitor_uses_distinct_virtual_desktop_offsets():
     assert "-offset_x" in s1.pre_input_args
     assert s1.pre_input_args[s1.pre_input_args.index("-offset_x") + 1] == "1920"
     assert "2560x1440" in s1.pre_input_args
+
+
+def test_deduplicate_output_stems_avoids_existing_files():
+    stems = deduplicate_output_stems(
+        ["clip", "clip"],
+        existing_stems={"clip", "clip_2"},
+    )
+    assert stems == ["clip_3", "clip_4"]
+
+
+def test_cli_load_layout_preserves_phys_offsets_for_gdigrab(tmp_path: Path):
+    import json
+
+    from splitrec.__main__ import _load_layout
+
+    cfg_file = tmp_path / "layout.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "monitor": {
+                    "id": "mon_left",
+                    "name": "Left",
+                    "width": 1920,
+                    "height": 1080,
+                    "dpr": 1.0,
+                    "capture_index": 1,
+                    "phys_x": -640,
+                    "phys_y": 140,
+                },
+                "regions": [{"x": 0, "y": 0, "w": 640, "h": 360, "name": "A"}],
+                "profile": {"capture_backend": "gdigrab"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    mon, regions, profile, _out_dir = _load_layout(cfg_file)
+    assert (mon.phys_x, mon.phys_y) == (-640, 140)
+    assert regions[0].monitor_id == "mon_left"
+    spec = WinCaptureSourceBuilder(profile.capture_backend).build_capture(mon, 30, True)
+    assert spec.pre_input_args[spec.pre_input_args.index("-offset_x") + 1] == "-640"
+    assert spec.pre_input_args[spec.pre_input_args.index("-offset_y") + 1] == "140"

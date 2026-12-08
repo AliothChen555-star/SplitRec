@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
@@ -96,6 +97,7 @@ class FfmpegEngine:
         self._cancel_requested = threading.Event()
         self._start_done = threading.Event()
         self._start_done.set()
+        self._armed = False
         self._stop_in_progress = False
         self._error_notified = False
 
@@ -104,6 +106,7 @@ class FfmpegEngine:
         self._config: SessionConfig | None = None
         self._session_dir: Path | None = None
         self._mkv_paths: list[Path] = []
+        self._final_paths: list[Path] = []
         self._log_path: Path | None = None
         self._first_error: str | None = None
         self._t_video0: float | None = None
@@ -160,23 +163,50 @@ class FfmpegEngine:
             )
         return self._probe_report
 
-    def start(self, config: SessionConfig, max_frames: int | None = None) -> None:
+    def arm(self) -> None:
+        """Arm a session before spawning start() so an early stop() cancels it."""
         with self._lock:
             if self._state not in (EngineState.IDLE, EngineState.ERROR):
-                raise RuntimeError(f"Cannot start recording in state {self._state.value}")
+                raise RuntimeError(f"Cannot arm recording in state {self._state.value}")
+            self._armed = True
             self._cancel_requested.clear()
-            self._start_done.clear()
             self._stop_in_progress = False
             self._error_notified = False
             self._first_error = None
-            self._t_video0 = None
-            self._config = config
-            self._proc = None
-            self._mkv_paths = []
-            self._audio_recorder = None
-            self._audio_wav_path = None
-            self._mic_recorder = None
-            self._mic_wav_path = None
+        self._set_state(EngineState.PREPARING)
+
+    def start(self, config: SessionConfig, max_frames: int | None = None) -> None:
+        cancelled_before_start = False
+        with self._lock:
+            if self._armed:
+                self._armed = False
+                if self._cancel_requested.is_set():
+                    cancelled_before_start = True
+                else:
+                    self._start_done.clear()
+            else:
+                if self._state not in (EngineState.IDLE, EngineState.ERROR):
+                    raise RuntimeError(f"Cannot start recording in state {self._state.value}")
+                self._cancel_requested.clear()
+                self._start_done.clear()
+                self._stop_in_progress = False
+                self._error_notified = False
+                self._first_error = None
+
+            if not cancelled_before_start:
+                self._t_video0 = None
+                self._config = config
+                self._proc = None
+                self._mkv_paths = []
+                self._final_paths = []
+                self._audio_recorder = None
+                self._audio_wav_path = None
+                self._mic_recorder = None
+                self._mic_wav_path = None
+
+        if cancelled_before_start:
+            self._set_state(EngineState.IDLE)
+            return
 
         self._set_state(EngineState.PREPARING)
         try:
@@ -208,10 +238,10 @@ class FfmpegEngine:
             else:
                 session_dir = config.output_dir
 
+            ext = "." + config.profile.container.lower().lstrip(".")
             raw_stems = [
                 format_output_stem(config.profile.filename_template, r, now) for r in enabled
             ]
-            unique_stems = deduplicate_output_stems(raw_stems)
 
             builder = self._source_builder or WinCaptureSourceBuilder(
                 config.profile.capture_backend
@@ -228,9 +258,25 @@ class FfmpegEngine:
                     return
 
                 session_dir.mkdir(parents=True, exist_ok=True)
+                existing_stems = {
+                    p.stem.lower()
+                    for p in session_dir.iterdir()
+                    if p.is_file() and p.suffix.lower() in {ext, ".mkv"}
+                }
+                unique_stems = deduplicate_output_stems(raw_stems, existing_stems=existing_stems)
+                session_tag = uuid.uuid4().hex[:8]
+
                 self._session_dir = session_dir
-                self._mkv_paths = [session_dir / f"{stem}.mkv" for stem in unique_stems]
-                self._log_path = session_dir / "ffmpeg.log"
+                self._mkv_paths = [
+                    session_dir / f"._splitrec_tmp_{session_tag}_{i}.mkv"
+                    for i in range(len(unique_stems))
+                ]
+                self._final_paths = [session_dir / f"{stem}{ext}" for stem in unique_stems]
+                self._log_path = (
+                    session_dir / "ffmpeg.log"
+                    if config.profile.create_session_subfolder
+                    else session_dir / f"ffmpeg_{session_tag}.log"
+                )
 
                 argv = build_recording_command(
                     ffmpeg_path=self.ffmpeg_path,
@@ -250,7 +296,7 @@ class FfmpegEngine:
                             sample_rate=config.profile.audio_sample_rate,
                             channels=config.profile.audio_channels,
                         )
-                        wav_path = session_dir / "_system_audio.wav"
+                        wav_path = session_dir / f"._splitrec_sys_{session_tag}.wav"
                         if rec.start(wav_path):
                             self._audio_recorder = rec
                             self._audio_wav_path = wav_path
@@ -260,7 +306,7 @@ class FfmpegEngine:
                             sample_rate=config.profile.audio_sample_rate,
                             channels=config.profile.audio_channels,
                         )
-                        mic_wav = session_dir / "_mic_audio.wav"
+                        mic_wav = session_dir / f"._splitrec_mic_{session_tag}.wav"
                         if mic.start(mic_wav):
                             self._mic_recorder = mic
                             self._mic_wav_path = mic_wav
@@ -380,18 +426,28 @@ class FfmpegEngine:
         override_audio_wav: Path | None = None,
         override_audio_tracks: list[AudioTrackSpec] | None = None,
     ) -> list[Path]:
-        """Gracefully stop FFmpeg (or cancel an in-flight start) and remux MKVs once."""
-        self._cancel_requested.set()
-        # Wait for any in-flight start() / encoder probe to either abort or populate _proc.
-        self._start_done.wait(timeout=max(timeout, 30.0))
+        """Gracefully stop FFmpeg (or cancel an in-flight/armed start) and remux MKVs once."""
+        with self._lock:
+            self._cancel_requested.set()
+            in_flight = not self._start_done.is_set()
+        if in_flight:
+            # Wait for any in-flight start() / encoder probe to either abort or populate _proc.
+            self._start_done.wait(timeout=max(timeout, 30.0))
 
         with self._lock:
             if self._stop_in_progress:
                 return []
             proc = self._proc
             config = self._config
+            failed_error = (
+                self._first_error or "Recording failed"
+                if self._state == EngineState.ERROR
+                else None
+            )
             if proc is None or config is None:
                 self._stop_audio_recorders_discard()
+                if failed_error is not None:
+                    raise RuntimeError(failed_error)
                 if self._state not in (EngineState.IDLE, EngineState.ERROR):
                     self._set_state(EngineState.IDLE)
                 return []
@@ -473,6 +529,7 @@ class FfmpegEngine:
             outputs = finalize_session(
                 ffmpeg_path=self.ffmpeg_path,
                 mkv_paths=self._mkv_paths,
+                final_paths=self._final_paths,
                 target_container=config.profile.container,
                 audio_tracks=tracks,
                 audio_track_mode=config.profile.audio_track_mode,

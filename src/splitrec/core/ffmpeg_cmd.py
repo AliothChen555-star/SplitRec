@@ -45,9 +45,12 @@ def format_output_stem(
     return sanitize_filename(rendered, f"region{region.index}")
 
 
-def deduplicate_output_stems(stems: list[str]) -> list[str]:
-    """Ensure every output stem in a session is unique (case-insensitive for Windows)."""
-    used: set[str] = set()
+def deduplicate_output_stems(
+    stems: list[str],
+    existing_stems: set[str] | None = None,
+) -> list[str]:
+    """Ensure every output stem is unique and does not collide with existing files."""
+    used: set[str] = {s.lower() for s in (existing_stems or ())}
     result: list[str] = []
     for raw in stems:
         base = sanitize_filename(raw, "region")
@@ -195,23 +198,35 @@ def build_audio_encode_command(
     channels: int = 2,
     bitrate_kbps: int = 192,
     volume_percent: int = 100,
+    trim_start_sec: float = 0.0,
+    target_duration_sec: float | None = None,
 ) -> list[str]:
-    """Encode one captured WAV track into AAC M4A with optional volume gain."""
+    """Encode one captured WAV track into AAC M4A with optional gain and duration alignment."""
     argv = [
         ffmpeg_path,
         "-hide_banner",
         "-loglevel",
         "error",
         "-y",
-        "-i",
-        str(wav_path),
     ]
+    if trim_start_sec >= 0.005:
+        argv += ["-ss", f"{trim_start_sec:.3f}"]
+    argv += ["-i", str(wav_path)]
+
+    af_parts: list[str] = []
     if volume_percent != 100:
         gain = max(0.0, volume_percent / 100.0)
-        af = f"volume={gain:.2f}"
+        af_parts.append(f"volume={gain:.2f}")
         if gain > 1.0:
-            af += ",alimiter=limit=0.98"
-        argv += ["-af", af]
+            af_parts.append("alimiter=limit=0.98")
+    if target_duration_sec is not None and target_duration_sec > 0:
+        af_parts.append("apad")
+    if af_parts:
+        argv += ["-af", ",".join(af_parts)]
+
+    if target_duration_sec is not None and target_duration_sec > 0:
+        argv += ["-t", f"{target_duration_sec:.3f}"]
+
     argv += [
         "-c:a",
         "aac",
@@ -233,6 +248,8 @@ def build_audio_mix_command(
     sample_rate: int = 48000,
     channels: int = 2,
     bitrate_kbps: int = 192,
+    trim_start_sec: float = 0.0,
+    target_duration_sec: float | None = None,
 ) -> list[str]:
     """Mix multiple WAV tracks with per-track volume & relative delay into one AAC M4A."""
     if not tracks:
@@ -247,6 +264,8 @@ def build_audio_mix_command(
             channels=channels,
             bitrate_kbps=bitrate_kbps,
             volume_percent=t.volume_percent,
+            trim_start_sec=trim_start_sec,
+            target_duration_sec=target_duration_sec,
         )
 
     argv = [ffmpeg_path, "-hide_banner", "-loglevel", "error", "-y"]
@@ -266,15 +285,26 @@ def build_audio_mix_command(
         filter_parts.append(f"[{i}:a]{','.join(chain)}[t{i}]")
         mix_labels.append(f"[t{i}]")
 
-    filter_parts.append(
-        f"{''.join(mix_labels)}amix=inputs={len(tracks)}:duration=longest:normalize=0,"
-        "alimiter=limit=0.98[aout]"
-    )
+    post_mix = [
+        f"amix=inputs={len(tracks)}:duration=longest:normalize=0",
+        "alimiter=limit=0.98",
+    ]
+    if trim_start_sec >= 0.005:
+        post_mix.append(f"atrim=start={trim_start_sec:.3f}")
+        post_mix.append("asetpts=PTS-STARTPTS")
+    if target_duration_sec is not None and target_duration_sec > 0:
+        post_mix.append("apad")
+    filter_parts.append(f"{''.join(mix_labels)}{','.join(post_mix)}[aout]")
+
     argv += [
         "-filter_complex",
         ";".join(filter_parts),
         "-map",
         "[aout]",
+    ]
+    if target_duration_sec is not None and target_duration_sec > 0:
+        argv += ["-t", f"{target_duration_sec:.3f}"]
+    argv += [
         "-c:a",
         "aac",
         "-ar",

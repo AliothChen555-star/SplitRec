@@ -29,7 +29,7 @@ def _ffprobe_info(ffprobe: str, path: Path) -> dict:
             "error",
             "-count_frames",
             "-show_entries",
-            "stream=codec_type,codec_name,width,height,nb_read_frames"
+            "stream=codec_type,codec_name,width,height,nb_read_frames,duration"
             ":stream_tags=handler_name,title:format=duration",
             "-of",
             "json",
@@ -473,3 +473,217 @@ def test_unexpected_ffmpeg_exit_triggers_error_state_and_callback(tmp_path: Path
     assert err_event.wait(timeout=10.0), "on_error callback was not triggered!"
     assert engine.state == EngineState.ERROR
     assert len(errors) == 1 and errors[0]
+
+
+def test_mkv_audio_mux_does_not_overwrite_clip_muxed_region(tmp_path: Path):
+    """Regression P1-1a: regions named 'clip' and 'clip_muxed' in MKV+audio mode both survive."""
+    ff, fp = _locate_tools()
+    fake_probe = ProbeReport(
+        ffmpeg_version="integration",
+        os_name="Windows",
+        capabilities={"libx264": EncoderCapability("libx264", True, False, 0)},
+    )
+    engine = FfmpegEngine(
+        ffmpeg_path=ff,
+        source_builder=SyntheticCaptureSourceBuilder(duration_sec=1.0),
+        probe_report=fake_probe,
+    )
+    cfg = SessionConfig(
+        monitor=MonitorInfo("mon0", "屏1", 1280, 720, 1.0, 0),
+        regions=[
+            Region(0, 0, 320, 240, name="clip", index=1),
+            Region(320, 0, 640, 360, name="clip_muxed", index=2),
+        ],
+        profile=RecordingProfile(
+            record_system_audio=False,
+            container="mkv",
+            filename_template="{name}",
+            create_session_subfolder=True,
+        ),
+        output_dir=tmp_path,
+    )
+    engine.start(cfg)
+    assert engine.wait_until_recording(timeout=10.0)
+    while engine._proc is not None and engine._proc.poll() is None:
+        time.sleep(0.05)
+
+    wav = _write_test_wav(tmp_path / "sys.wav", seconds=1.0)
+    outputs = engine.stop(override_audio_wav=wav)
+    assert [p.name for p in outputs] == ["clip.mkv", "clip_muxed.mkv"]
+    sizes = []
+    for p in outputs:
+        assert p.exists() and p.stat().st_size > 0
+        info = _ffprobe_info(fp, p)
+        v = next(s for s in info["streams"] if s["codec_type"] == "video")
+        a = [s for s in info["streams"] if s["codec_type"] == "audio"]
+        assert len(a) == 1
+        sizes.append((v["width"], v["height"]))
+    assert sizes == [(320, 240), (640, 360)]
+
+
+def test_no_subfolder_same_template_does_not_overwrite_existing_mp4(tmp_path: Path):
+    """Regression P1-1b: create_session_subfolder=False + {name} must not overwrite prior MP4."""
+    ff, fp = _locate_tools()
+    fake_probe = ProbeReport(
+        ffmpeg_version="integration",
+        os_name="Windows",
+        capabilities={"libx264": EncoderCapability("libx264", True, False, 0)},
+    )
+    profile = RecordingProfile(
+        record_system_audio=False,
+        container="mp4",
+        filename_template="{name}",
+        create_session_subfolder=False,
+    )
+
+    def _record_once(width: int, height: int) -> list[Path]:
+        eng = FfmpegEngine(
+            ffmpeg_path=ff,
+            source_builder=SyntheticCaptureSourceBuilder(duration_sec=1.0),
+            probe_report=fake_probe,
+        )
+        cfg = SessionConfig(
+            monitor=MonitorInfo("mon0", "屏1", 1280, 720, 1.0, 0),
+            regions=[Region(0, 0, width, height, name="clip", index=1)],
+            profile=profile,
+            output_dir=tmp_path,
+        )
+        eng.start(cfg)
+        assert eng.wait_until_recording(timeout=10.0)
+        while eng._proc is not None and eng._proc.poll() is None:
+            time.sleep(0.05)
+        return eng.stop()
+
+    first = _record_once(320, 240)
+    second = _record_once(640, 360)
+    assert first[0].name == "clip.mp4"
+    assert second[0].name == "clip_2.mp4"
+    v1 = next(s for s in _ffprobe_info(fp, first[0])["streams"] if s["codec_type"] == "video")
+    v2 = next(s for s in _ffprobe_info(fp, second[0])["streams"] if s["codec_type"] == "video")
+    assert (v1["width"], v1["height"]) == (320, 240)
+    assert (v2["width"], v2["height"]) == (640, 360)
+
+
+def test_pre_start_stop_cancels_armed_engine_without_launching_ffmpeg(tmp_path: Path):
+    """Regression P1-2 (engine): stop() after arm() and before start() must abort start()."""
+    ff, _fp = _locate_tools()
+    fake_probe = ProbeReport(
+        ffmpeg_version="integration",
+        os_name="Windows",
+        capabilities={"libx264": EncoderCapability("libx264", True, False, 0)},
+    )
+    engine = FfmpegEngine(
+        ffmpeg_path=ff,
+        source_builder=SyntheticCaptureSourceBuilder(duration_sec=1.0),
+        probe_report=fake_probe,
+    )
+    cfg = SessionConfig(
+        monitor=MonitorInfo("mon0", "屏1", 1280, 720, 1.0, 0),
+        regions=[Region(0, 0, 640, 360, name="A", index=1)],
+        profile=RecordingProfile(record_system_audio=False, container="mp4"),
+        output_dir=tmp_path,
+    )
+    engine.arm()
+    assert engine.stop() == []
+    # Now start() finally runs on the background thread -> must abort immediately!
+    engine.start(cfg)
+    assert engine.state == EngineState.IDLE
+    assert engine._proc is None
+    assert list(tmp_path.rglob("*.mp4")) == []
+    assert list(tmp_path.rglob("*.mkv")) == []
+
+
+def test_cli_record_returns_nonzero_when_ffmpeg_fails(tmp_path: Path, monkeypatch, capsys):
+    """Regression P2-1 (CLI): broken capture source must return non-zero and print error."""
+    import json
+
+    from splitrec import __main__ as cli_mod
+    from splitrec.platform.base import CaptureInputSpec
+
+    ff, _fp = _locate_tools()
+    cfg_file = tmp_path / "broken.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "monitor": {"id": "m0", "width": 1280, "height": 720},
+                "regions": [{"x": 0, "y": 0, "w": 640, "h": 360, "name": "A"}],
+                "profile": {
+                    "record_system_audio": False,
+                    "encoder": "libx264",
+                    "capture_backend": "ddagrab",
+                },
+                "output_dir": str(tmp_path / "out"),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _BrokenBuilder:
+        def __init__(self, _backend: str = "ddagrab") -> None:
+            pass
+
+        def build_capture(
+            self, monitor: MonitorInfo, fps: int, draw_mouse: bool
+        ) -> CaptureInputSpec:
+            return CaptureInputSpec(pre_input_args=[], filter_head="nonexistent_filter_xyz_999")
+
+    monkeypatch.setattr(cli_mod, "WinCaptureSourceBuilder", _BrokenBuilder)
+    rc = cli_mod.main(
+        ["record", "--config", str(cfg_file), "--seconds", "1", "--quiet", "--ffmpeg", ff]
+    )
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert captured.err.strip()
+    assert list((tmp_path / "out").rglob("*.mp4")) == []
+
+
+def test_long_audio_track_does_not_stretch_video_duration(tmp_path: Path):
+    """Regression P2-3: 4.0s audio + 2.0s (60-frame) video must yield ~2.0s MP4, not 4.0s."""
+    ff, fp = _locate_tools()
+    fake_probe = ProbeReport(
+        ffmpeg_version="integration",
+        os_name="Windows",
+        capabilities={"libx264": EncoderCapability("libx264", True, False, 0)},
+    )
+    for mode in ("mixed", "separate"):
+        out_dir = tmp_path / mode
+        engine = FfmpegEngine(
+            ffmpeg_path=ff,
+            source_builder=SyntheticCaptureSourceBuilder(duration_sec=2.0),
+            probe_report=fake_probe,
+        )
+        cfg = SessionConfig(
+            monitor=MonitorInfo("mon0", "屏1", 1280, 720, 1.0, 0),
+            regions=[Region(0, 0, 640, 360, name="同步测试", index=1)],
+            profile=RecordingProfile(
+                record_system_audio=False,
+                audio_track_mode=mode,
+                container="mp4",
+            ),
+            output_dir=out_dir,
+        )
+        engine.start(cfg)
+        assert engine.wait_until_recording(timeout=10.0)
+        while engine._proc is not None and engine._proc.poll() is None:
+            time.sleep(0.05)
+
+        long_sys = _write_test_wav(tmp_path / f"long_sys_{mode}.wav", seconds=4.0)
+        long_mic = _write_test_wav(tmp_path / f"long_mic_{mode}.wav", seconds=3.5)
+        outputs = engine.stop(
+            override_audio_tracks=[
+                AudioTrackSpec(long_sys, "System Audio", volume_percent=100),
+                AudioTrackSpec(long_mic, "Microphone", volume_percent=100),
+            ]
+        )
+        assert len(outputs) == 1
+        info = _ffprobe_info(fp, outputs[0])
+        v = next(s for s in info["streams"] if s["codec_type"] == "video")
+        a_streams = [s for s in info["streams"] if s["codec_type"] == "audio"]
+        assert int(v["nb_read_frames"]) == 60
+        fmt_dur = float(info["format"]["duration"])
+        v_dur = float(v["duration"])
+        assert abs(fmt_dur - v_dur) <= 0.05, f"{mode}: fmt_dur={fmt_dur} vs v_dur={v_dur}"
+        assert fmt_dur < 2.1, f"{mode}: audio stretched MP4 to {fmt_dur}s!"
+        for a in a_streams:
+            a_dur = float(a["duration"])
+            assert abs(a_dur - v_dur) <= 0.05, f"{mode}: a_dur={a_dur} vs v_dur={v_dur}"
