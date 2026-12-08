@@ -23,3 +23,5 @@ recording pipelines or Qt UI/DPI/Windows integration.
    change to capture/encoding pipelines should be checked with `verify_outputs.py`.
 7. **License hygiene**: Project license is `GPL-3.0-or-later`. Whenever adding a third-party
    dependency, verify GPL-3.0 compatibility and update `THIRD_PARTY_NOTICES.md`.
+8. **Keep `DEVLOG.md` updated**: After every milestone or meaningful bugfix, append a concise entry
+   to `DEVLOG.md` recording what changed, how it was implemented, pitfalls hit, and verification results.
