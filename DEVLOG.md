@@ -207,9 +207,32 @@
 
 ---
 
+## 2026-12-08 · 代码审查全量修复（4× P1、4× P2、1× P3）
+
+### 做了什么
+针对 `37cd5d8` 的深度代码审查报告，一次性修复全部 **9 个问题** 并逐条补齐自动化回归测试：
+
+| 级别 | 问题 | 修复方式 |
+|---|---|---|
+| **P1-1** | 跨屏默认区域名均为 `区域1`，同秒写出同名 MKV 互相覆盖丢文件 | 引擎层新增 `deduplicate_output_stems()`（大小写无关去重，自动追加 `_2`/`_3`）；UI 层 `_on_overlay_confirmed()` 跨屏合并时同步对碰撞的默认区域名重新编号 |
+| **P1-2** | 双音源同开时 `stop()` 误用 `if not tracks`，导致麦克风轨被跳过、WAV 滞留 | 改为显式判断 `has_override`，正常停录路径完整收集系统回环与麦克风两份 WAV 并清理临时文件 |
+| **P1-3** | 封装加了 `-shortest`，短音轨会直接截断完整视频并删除原 MKV | 移除 `build_remux_command` 中的 `-shortest`，始终完整保留全部视频帧 |
+| **P1-4** | 准备/探测期间点停止后 FFmpeg 仍会启动；连续停录并发封装；关窗截断保存 | `FfmpegEngine` 引入 `_lock`、`_cancel_requested`、`_start_done`、`_stop_in_progress` 序列化启停；`MainWindow` 增加 `_stopping` 幂等保护并在 `closeEvent` 中 `join` 等待保存线程结束 |
+| **P2-1** | FFmpeg 非零异常退出时状态卡死在 `PREPARING`，界面不报错 | 新增 `_watch_process()` 守护线程监听非预期退出，自动释放录音器、切入 `ERROR` 并单次触发 `on_error` 回调 |
+| **P2-2** | GDI 兼容模式多屏都用 `-i desktop` 无偏移，副屏误裁主屏位置 | `MonitorInfo` 增加 `phys_x`/`phys_y`（`monitors.py` 通过 Win32 `EnumDisplayMonitors` 读取真实虚拟桌面物理偏移），`gdigrab` 传入 `-offset_x`/`-offset_y`/`-video_size` |
+| **P2-3** | 所有编码器满额时仍回落 `usable[-1]` 突破硬编并发上限 | 总并发容量不足时明确抛出可读 `RuntimeError`，不再静默超限拖垮录制 |
+| **P2-4** | CI 使用 `uv pip install -e . pytest ruff --no-deps` 导致干净环境缺 `pluggy` | 拆为两步：正常安装 `pytest ruff platformdirs`，再 `--no-deps` 安装 `-e .` |
+| **P3-1** | MP4 双音轨 `ffprobe` 均显示 `SoundHandler`，缺少可区分标题 | `build_remux_command` 同时写入 `title` 与 `handler_name` 元数据 |
+
+### 验证结果
+- 新增 9 项回归测试（含真实模拟双录音器停录、60 帧视频 + 0.5 秒短音轨不截断、探测中途取消启动、坏滤镜异常退出自动报错、`ffprobe` 校验 MP4 `handler_name` 等）。
+- `ruff check src tests` 0 报错；全套 `pytest` **93/93 通过**；并在干净隔离临时虚拟环境中复跑 CI 命令验证 `clean_ci_exit=0`。
+
+---
+
 ## 当前状态与待办
 
-- **已完成**：M0 骨架与原型、M1 多屏/双音源录制引擎与 CLI、M2 截图式框选遮罩、M3 极简主窗口与 5 标签全面高级设置、M4 开录闪亮红框/迷你条/防录入自身/全局热键、混合 DPI 跨屏修复、双通道音频混音与独立多轨（**84/84 自动化测试通过**）。
+- **已完成**：M0 骨架与原型、M1 多屏/双音源录制引擎与 CLI、M2 截图式框选遮罩、M3 极简主窗口与 5 标签全面高级设置、M4 开录闪亮红框/迷你条/防录入自身/全局热键、混合 DPI 跨屏修复、双通道音频混音与独立多轨、9 项代码审查 P1–P3 修复（**93/93 自动化测试通过**）。
 - **后续计划**：
   - M5 增强：录制暂停/继续（分段无损拼接）、悬停吸附窗口边缘、整屏同步输出开关、录制中途跟随默认音频设备切换；
   - M6 开源发布：锁定发布用稳定版 GPL FFmpeg（`ffmpeg.lock.json`）、打包（PyInstaller/Nuitka + Inno Setup 安装包与便携版 zip）、完善中英 README / 截图 GIF / Release 源码合规附件。

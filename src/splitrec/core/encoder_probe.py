@@ -268,7 +268,11 @@ def assign_encoders_for_regions(
                 chosen = enc
                 break
         if chosen is None:
-            chosen = usable[-1]
+            total_cap = sum(report.capabilities[e].max_concurrent for e in usable)
+            raise RuntimeError(
+                f"可用编码器并发上限不足：需要 {region_count} 路，当前总上限为 {total_cap} 路。"
+                "请减少区域数量或启用无并发上限的软件编码器。"
+            )
         usage[chosen] = usage.get(chosen, 0) + 1
         assigned.append(chosen)
     return assigned

@@ -270,3 +270,44 @@ def test_mixed_dpi_preview_and_overlay_fill_full_canvas_not_top_left(qtbot):
     assert ov_sample.green() > 160 and ov_sample.red() < 40, (
         f"Overlay shrunk! Got {ov_sample.name()}"
     )
+
+
+def test_cross_monitor_overlay_deduplicates_names_and_stop_is_idempotent(qtbot, tmp_path: Path):
+    """Regression P1-1 (UI) & P1-4 (UI double-stop guard)."""
+    import threading
+    import time
+
+    win = MainWindow(
+        config=AppConfig(output_dir=str(tmp_path / "out")),
+        config_path=tmp_path / "config.json",
+        screen_provider=FakeScreenProvider(dual=True),  # type: ignore[arg-type]
+        enable_live_preview=False,
+    )
+    qtbot.addWidget(win)
+    win._on_overlay_confirmed("fake0", [Region(0, 0, 640, 360, name="区域1", index=1)])
+    win._on_overlay_confirmed("fake1", [Region(0, 0, 800, 600, name="区域1", index=1)])
+    assert len(win._regions) == 2
+    assert len({r.name for r in win._regions}) == 2
+
+    stop_calls = 0
+    release = threading.Event()
+
+    class _FakeEngine:
+        _error_notified = False
+
+        def stop(self) -> list[Path]:
+            nonlocal stop_calls
+            stop_calls += 1
+            release.wait(timeout=2.0)
+            return []
+
+    win._recording = True
+    win._stopping = False
+    win._engine = _FakeEngine()  # type: ignore[assignment]
+    win.stop_recording()
+    win.stop_recording()  # second call while stopping must be ignored
+    time.sleep(0.05)
+    release.set()
+    if win._stop_thread is not None:
+        win._stop_thread.join(timeout=3.0)
+    assert stop_calls == 1

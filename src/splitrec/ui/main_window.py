@@ -93,6 +93,9 @@ class MainWindow(QMainWindow):
 
         self._engine: FfmpegEngine | None = None
         self._recording = False
+        self._stopping = False
+        self._start_thread: threading.Thread | None = None
+        self._stop_thread: threading.Thread | None = None
         self._last_saved_dir: Path | None = None
         self._countdown_left = 0
         self._enable_live_preview = enable_live_preview
@@ -470,8 +473,16 @@ class MainWindow(QMainWindow):
     def _on_overlay_confirmed(self, monitor_id: str, new_for_mon: list[Region]) -> None:
         self._overlay = None
         others = [r for r in self._regions if (r.monitor_id or self._monitor.id) != monitor_id]
+        used_names = {(r.name or "").lower() for r in others}
+        next_num = len(others) + 1
         for r in new_for_mon:
             r.monitor_id = monitor_id
+            if not r.name or r.name.lower() in used_names:
+                while f"区域{next_num}".lower() in used_names:
+                    next_num += 1
+                r.name = f"区域{next_num}"
+                next_num += 1
+            used_names.add(r.name.lower())
         self._regions = others + new_for_mon
         self._selected_id = new_for_mon[0].id if new_for_mon else (others[0].id if others else None)
         self._sync_all_views()
@@ -553,6 +564,8 @@ class MainWindow(QMainWindow):
 
     # ---- recording lifecycle ----
     def toggle_recording(self) -> None:
+        if self._stopping:
+            return
         if self._recording:
             self.stop_recording()
         else:
@@ -600,6 +613,7 @@ class MainWindow(QMainWindow):
 
     def _begin_engine_session(self) -> None:
         self._recording = True
+        self._stopping = False
         self._preview_timer.stop()
         self._sync_audio_monitor()
         self._sync_all_views()
@@ -631,14 +645,17 @@ class MainWindow(QMainWindow):
         self._mini_bar.set_region_count(sum(1 for r in self._regions if r.enabled))
         self._mini_bar.set_elapsed(0)
 
+        engine = self._engine
+
         def _worker_start() -> None:
             try:
-                assert self._engine is not None
-                self._engine.start(cfg)
+                engine.start(cfg)
             except Exception as exc:  # noqa: BLE001
-                self._sig_engine_error.emit(str(exc))
+                if not engine._error_notified:
+                    self._sig_engine_error.emit(str(exc))
 
-        threading.Thread(target=_worker_start, daemon=True).start()
+        self._start_thread = threading.Thread(target=_worker_start, daemon=True)
+        self._start_thread.start()
         self.hide()
         self._position_and_show_mini_bar()
         if self._quality.profile().flash_border_on_start:
@@ -682,8 +699,9 @@ class MainWindow(QMainWindow):
             self.stop_recording()
 
     def stop_recording(self) -> None:
-        if not self._recording or self._engine is None:
+        if not self._recording or self._stopping or self._engine is None:
             return
+        self._stopping = True
         self._disk_timer.stop()
         self._mini_bar.hide()
         self._lbl_rec_hint.setText("正在保存视频…")
@@ -694,9 +712,11 @@ class MainWindow(QMainWindow):
                 outputs = engine.stop()
                 self._sig_recording_finished.emit(outputs)
             except Exception as exc:  # noqa: BLE001
-                self._sig_engine_error.emit(str(exc))
+                if not engine._error_notified:
+                    self._sig_engine_error.emit(str(exc))
 
-        threading.Thread(target=_worker_stop, daemon=True).start()
+        self._stop_thread = threading.Thread(target=_worker_stop, daemon=True)
+        self._stop_thread.start()
 
     def _on_engine_state(self, state: EngineState) -> None:
         if state == EngineState.FINALIZING:
@@ -707,6 +727,8 @@ class MainWindow(QMainWindow):
 
     def _on_engine_error(self, message: str) -> None:
         self._recording = False
+        self._stopping = False
+        self._engine = None
         self._disk_timer.stop()
         self._mini_bar.hide()
         self._activate_window()
@@ -716,6 +738,7 @@ class MainWindow(QMainWindow):
 
     def _on_recording_finished(self, outputs: list[Path]) -> None:
         self._recording = False
+        self._stopping = False
         self._engine = None
         if outputs:
             self._last_saved_dir = outputs[0].parent
@@ -743,8 +766,12 @@ class MainWindow(QMainWindow):
         self._meter_timer.stop()
         self._sys_level_monitor.stop()
         self._mic_level_monitor.stop()
-        if self._recording:
+        if self._recording and not self._stopping:
             self.stop_recording()
+        if self._start_thread is not None and self._start_thread.is_alive():
+            self._start_thread.join(timeout=15.0)
+        if self._stop_thread is not None and self._stop_thread.is_alive():
+            self._stop_thread.join(timeout=15.0)
         for ov in self._border_flashes:
             ov.close()
         self._persist()

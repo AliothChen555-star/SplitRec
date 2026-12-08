@@ -45,6 +45,22 @@ def format_output_stem(
     return sanitize_filename(rendered, f"region{region.index}")
 
 
+def deduplicate_output_stems(stems: list[str]) -> list[str]:
+    """Ensure every output stem in a session is unique (case-insensitive for Windows)."""
+    used: set[str] = set()
+    result: list[str] = []
+    for raw in stems:
+        base = sanitize_filename(raw, "region")
+        candidate = base
+        suffix = 2
+        while candidate.lower() in used:
+            candidate = f"{base}_{suffix}"
+            suffix += 1
+        used.add(candidate.lower())
+        result.append(candidate)
+    return result
+
+
 def _scale_filter(profile: RecordingProfile) -> str:
     if profile.output_scale_percent == 100:
         return ""
@@ -304,14 +320,18 @@ def build_remux_command(
         argv += ["-map", "0:v:0"]
         for i in range(len(tracks)):
             argv += ["-map", f"{i + 1}:a:0"]
-        argv += ["-shortest"]
     else:
         argv += ["-map", "0"]
 
     argv += ["-c", "copy"]
     for i, tr in enumerate(tracks):
         if tr.title:
-            argv += [f"-metadata:s:a:{i}", f"title={tr.title}"]
+            argv += [
+                f"-metadata:s:a:{i}",
+                f"title={tr.title}",
+                f"-metadata:s:a:{i}",
+                f"handler_name={tr.title}",
+            ]
 
     if out_path.suffix.lower() in (".mp4", ".mov"):
         argv += ["-movflags", "+faststart"]

@@ -20,11 +20,13 @@ from splitrec.core.ffmpeg_cmd import (
     build_audio_mix_command,
     build_recording_command,
     build_remux_command,
+    deduplicate_output_stems,
     format_output_stem,
     sanitize_filename,
 )
-from splitrec.core.models import QualityLevel, RecordingProfile, Region
+from splitrec.core.models import MonitorInfo, QualityLevel, RecordingProfile, Region
 from splitrec.platform.base import CaptureInputSpec
+from splitrec.platform.win.capture_source import WinCaptureSourceBuilder
 
 
 def _ddagrab_spec() -> CaptureInputSpec:
@@ -223,4 +225,36 @@ def test_audio_volume_mix_and_separate_remux_commands():
         ],
     )
     assert sep.count("-map") == 3
-    assert "title=System Audio" in sep and "title=Microphone" in sep
+    assert "-shortest" not in sep
+    assert "title=System Audio" in sep and "handler_name=System Audio" in sep
+    assert "title=Microphone" in sep and "handler_name=Microphone" in sep
+
+
+def test_deduplicate_output_stems_prevents_cross_monitor_collision():
+    stems = deduplicate_output_stems(["2026-12-08_区域1", "2026-12-08_区域1", "2026-12-08_区域1"])
+    assert stems == ["2026-12-08_区域1", "2026-12-08_区域1_2", "2026-12-08_区域1_3"]
+
+
+def test_encoder_assignment_raises_when_all_capped_encoders_exhausted():
+    report = ProbeReport(
+        ffmpeg_version="capped",
+        os_name="Windows",
+        capabilities={
+            "h264_nvenc": EncoderCapability("h264_nvenc", True, True, max_concurrent=2),
+        },
+    )
+    with pytest.raises(RuntimeError, match="并发上限不足"):
+        assign_encoders_for_regions(3, RecordingProfile(), report, os_name="Windows")
+
+
+def test_gdigrab_multi_monitor_uses_distinct_virtual_desktop_offsets():
+    builder = WinCaptureSourceBuilder("gdigrab")
+    mon0 = MonitorInfo("m0", "屏1", 1920, 1080, 1.0, 0, phys_x=0, phys_y=0)
+    mon1 = MonitorInfo("m1", "屏2", 2560, 1440, 1.5, 1, phys_x=1920, phys_y=0)
+    s0 = builder.build_capture(mon0, 30, True)
+    s1 = builder.build_capture(mon1, 30, True)
+    assert "-offset_x" in s0.pre_input_args
+    assert s0.pre_input_args[s0.pre_input_args.index("-offset_x") + 1] == "0"
+    assert "-offset_x" in s1.pre_input_args
+    assert s1.pre_input_args[s1.pre_input_args.index("-offset_x") + 1] == "1920"
+    assert "2560x1440" in s1.pre_input_args

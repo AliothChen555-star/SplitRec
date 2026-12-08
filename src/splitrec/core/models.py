@@ -69,6 +69,8 @@ class MonitorInfo:
     height: int
     dpr: float = 1.0
     capture_index: int = 0
+    phys_x: int = 0
+    phys_y: int = 0
 
 
 @dataclass
