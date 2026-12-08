@@ -139,11 +139,17 @@ class FfmpegEngine:
         if self._state not in (EngineState.IDLE, EngineState.ERROR):
             raise RuntimeError(f"Cannot start recording in state {self._state.value}")
 
-        enabled = [
-            r.normalized(config.monitor.width, config.monitor.height)
-            for r in config.regions
-            if r.enabled
-        ]
+        monitors_map = config.resolved_monitors()
+        enabled = []
+        active_monitors: dict[str, object] = {}
+        for r in config.regions:
+            if not r.enabled:
+                continue
+            mon = monitors_map.get(r.monitor_id, config.monitor)
+            norm = r.normalized(mon.width, mon.height)
+            norm.monitor_id = mon.id
+            enabled.append(norm)
+            active_monitors[mon.id] = mon
         if not enabled:
             raise ValueError("No enabled regions to record.")
 
@@ -171,11 +177,14 @@ class FfmpegEngine:
 
         builder = self._source_builder or WinCaptureSourceBuilder(config.profile.capture_backend)
         fps = effective_fps(config.profile)
-        capture_spec = builder.build_capture(config.monitor, fps, config.profile.draw_mouse)
+        capture_specs = {
+            mid: builder.build_capture(mon, fps, config.profile.draw_mouse)  # type: ignore[arg-type]
+            for mid, mon in active_monitors.items()
+        }
 
         argv = build_recording_command(
             ffmpeg_path=self.ffmpeg_path,
-            capture_spec=capture_spec,
+            capture_spec=capture_specs,
             regions=enabled,
             profile=config.profile,
             encoders=encoders,

@@ -36,6 +36,7 @@ class RegionOverlay(QWidget):
         screen: Any,
         existing: list[Region] | None = None,
         min_size: int = MIN_REGION_SIZE,
+        monitor_id: str = "",
     ) -> None:
         super().__init__(
             None,
@@ -51,6 +52,7 @@ class RegionOverlay(QWidget):
 
         self._dpr = float(screen.devicePixelRatio() or 1.0)
         self._min_size = min_size
+        self._monitor_id = monitor_id
         self._shot: QPixmap = screen.grabWindow(0)
         self._shot_image: QImage = self._shot.toImage()
         self._bounds = QRect(0, 0, self._shot.width(), self._shot.height())
@@ -66,6 +68,7 @@ class RegionOverlay(QWidget):
                 w=r.w,
                 h=r.h,
                 enabled=r.enabled,
+                monitor_id=r.monitor_id or monitor_id,
             )
             for i, r in enumerate(existing or [])
         ]
@@ -267,6 +270,7 @@ class RegionOverlay(QWidget):
         ]
         for i, r in enumerate(cleaned):
             r.index = i + 1
+            r.monitor_id = r.monitor_id or self._monitor_id
             if not r.name:
                 r.name = f"区域{i + 1}"
         self.confirmed.emit(cleaned)
@@ -293,7 +297,15 @@ class RegionOverlay(QWidget):
                 return
             new_idx = len(self._regions) + 1
             self._regions.append(
-                Region(x=phys.x(), y=phys.y(), w=0, h=0, name=f"区域{new_idx}", index=new_idx)
+                Region(
+                    x=phys.x(),
+                    y=phys.y(),
+                    w=0,
+                    h=0,
+                    name=f"区域{new_idx}",
+                    index=new_idx,
+                    monitor_id=self._monitor_id,
+                )
             )
             self._active = len(self._regions) - 1
             self._drag = ("br", phys, QRect(phys.x(), phys.y(), 0, 0), True)

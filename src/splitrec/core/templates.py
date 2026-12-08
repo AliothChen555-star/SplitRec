@@ -5,7 +5,12 @@ from __future__ import annotations
 from splitrec.core.models import Region
 
 
-def apply_template(template_id: str, screen_w: int, screen_h: int) -> list[Region]:
+def apply_template(
+    template_id: str,
+    screen_w: int,
+    screen_h: int,
+    monitor_id: str = "",
+) -> list[Region]:
     """Return normalized physical-pixel regions for a named split template."""
     hw = (screen_w // 2) & ~1
     hh = (screen_h // 2) & ~1
@@ -49,4 +54,8 @@ def apply_template(template_id: str, screen_w: int, screen_h: int) -> list[Regio
     else:
         raise ValueError(f"Unknown template: {template_id!r}")
 
-    return [r.normalized(screen_w, screen_h) for r in raw]
+    out = []
+    for r in raw:
+        r.monitor_id = monitor_id
+        out.append(r.normalized(screen_w, screen_h))
+    return out

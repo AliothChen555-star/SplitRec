@@ -156,3 +156,34 @@ def test_filename_sanitization_and_remux_commands():
     assert "-itsoffset" in remux and "0.120" in remux
     assert "-movflags" in remux and "+faststart" in remux
     assert "-c" in remux and "copy" in remux
+
+
+def test_multi_monitor_builds_one_filter_graph_with_two_ddagrabs():
+    specs = {
+        "mon0": CaptureInputSpec(
+            pre_input_args=[],
+            filter_head="ddagrab=output_idx=0:framerate=30:draw_mouse=1,hwdownload,format=bgra",
+        ),
+        "mon1": CaptureInputSpec(
+            pre_input_args=[],
+            filter_head="ddagrab=output_idx=1:framerate=30:draw_mouse=1,hwdownload,format=bgra",
+        ),
+    }
+    regions = [
+        Region(0, 0, 960, 1080, name="屏1左", index=1, monitor_id="mon0"),
+        Region(960, 0, 960, 1080, name="屏1右", index=2, monitor_id="mon0"),
+        Region(0, 0, 1280, 720, name="屏2主", index=3, monitor_id="mon1"),
+    ]
+    argv = build_recording_command(
+        ffmpeg_path="ffmpeg",
+        capture_spec=specs,
+        regions=regions,
+        profile=RecordingProfile(),
+        encoders=["h264_nvenc", "h264_nvenc", "h264_nvenc"],
+        output_paths=[Path("r1.mkv"), Path("r2.mkv"), Path("r3.mkv")],
+    )
+    fc = argv[argv.index("-filter_complex") + 1]
+    assert "ddagrab=output_idx=0" in fc
+    assert "ddagrab=output_idx=1" in fc
+    assert "split=2[m0_s0][m0_s1]" in fc
+    assert "[v0]" in argv and "[v1]" in argv and "[v2]" in argv

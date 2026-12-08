@@ -9,7 +9,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtGui import QColor, QPixmap
-from PySide6.QtWidgets import QComboBox, QLabel, QPushButton, QSpinBox
+from PySide6.QtWidgets import QComboBox, QLabel, QPushButton, QSpinBox, QTabWidget
 
 from splitrec.core.config import AppConfig
 from splitrec.core.models import MonitorInfo, QualityLevel, Region
@@ -18,6 +18,7 @@ from splitrec.ui.border_flash import BorderFlashOverlay
 from splitrec.ui.main_window import MainWindow
 from splitrec.ui.mini_bar import MiniBar
 from splitrec.ui.region_overlay import RegionOverlay
+from splitrec.ui.widgets import ToggleSwitch
 
 
 class FakeScreen:
@@ -42,15 +43,18 @@ class FakeScreen:
 
 
 class FakeScreenProvider:
-    def __init__(self, dpr: float = 1.5, w: int = 1920, h: int = 1080) -> None:
-        self._screen = FakeScreen(dpr, w, h)
-        self._mon = MonitorInfo("fake0", f"显示器 1 · {w}×{h}", w, h, dpr, 0)
+    def __init__(self, dpr: float = 1.5, w: int = 1920, h: int = 1080, dual: bool = False) -> None:
+        self._screens = {"fake0": FakeScreen(dpr, w, h)}
+        self._mons = [MonitorInfo("fake0", f"显示器 1 · {w}×{h}", w, h, dpr, 0)]
+        if dual:
+            self._screens["fake1"] = FakeScreen(1.0, 2560, 1440)
+            self._mons.append(MonitorInfo("fake1", "显示器 2 · 2560×1440", 2560, 1440, 1.0, 1))
 
     def list_monitors(self) -> list[MonitorInfo]:
-        return [self._mon]
+        return list(self._mons)
 
-    def find_qscreen(self, _monitor_id: str) -> FakeScreen:
-        return self._screen
+    def find_qscreen(self, monitor_id: str) -> FakeScreen:
+        return self._screens.get(monitor_id, self._screens["fake0"])
 
 
 class NoOpExcluder:
@@ -162,3 +166,48 @@ def test_hotkey_shortcut_parser():
     assert parse_shortcut("F9") is not None
     assert parse_shortcut("Ctrl+Shift+A") is not None
     assert parse_shortcut("") is None
+
+
+def test_multi_monitor_regions_coexist_and_window_height_stays_stable(qtbot, tmp_path: Path):
+    win = MainWindow(
+        config=AppConfig(output_dir=str(tmp_path / "out")),
+        config_path=tmp_path / "config.json",
+        screen_provider=FakeScreenProvider(dual=True),  # type: ignore[arg-type]
+        enable_live_preview=False,
+    )
+    qtbot.addWidget(win)
+    win.show()
+    initial_h = win.height()
+
+    # Add 2 regions on monitor 1
+    win.apply_split_template("lr")
+    assert len(win._regions) == 2
+
+    # Switch to monitor 2 and add 2 regions -> total 4 regions across 2 monitors!
+    cmb = win.findChild(QComboBox, "monitor_selector")
+    assert cmb is not None
+    cmb.setCurrentIndex(1)
+    win.apply_split_template("tb")
+    assert len(win._regions) == 4
+    assert {r.monitor_id for r in win._regions} == {"fake0", "fake1"}
+    hint = win.findChild(QLabel, "record_hint")
+    assert hint is not None and "2 屏共 4 个区域" in hint.text()
+
+    # Toggle system sound ToggleSwitch
+    sw = win.findChild(ToggleSwitch, "system_sound_toggle")
+    assert sw is not None and sw.isChecked()
+    qtbot.mouseClick(sw, Qt.MouseButton.LeftButton)
+    assert not sw.isChecked()
+    assert win._quality.profile().record_system_audio is False
+
+    # Open Advanced Settings and click through all 5 tabs -> window height MUST NOT stretch!
+    adv_btn = win.findChild(QPushButton, "advanced_toggle_btn")
+    tabs = win.findChild(QTabWidget, "advanced_tabs")
+    assert adv_btn is not None and tabs is not None
+    qtbot.mouseClick(adv_btn, Qt.MouseButton.LeftButton)
+    for i in range(tabs.count()):
+        tabs.setCurrentIndex(i)
+        qtbot.wait(10)
+        assert win.height() == initial_h
+    qtbot.mouseClick(adv_btn, Qt.MouseButton.LeftButton)
+    assert win.height() == initial_h

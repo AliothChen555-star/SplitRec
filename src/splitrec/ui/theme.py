@@ -125,10 +125,10 @@ QPushButton[variant="rec"] {
     background: $rec;
     border: 3px solid rgba(255, 255, 255, 0.16);
     border-radius: 32px;
-    min-width: 64px;
-    max-width: 64px;
-    min-height: 64px;
-    max-height: 64px;
+    min-width: 58px;
+    max-width: 58px;
+    min-height: 58px;
+    max-height: 58px;
     padding: 0px;
 }
 QPushButton[variant="rec"]:hover {

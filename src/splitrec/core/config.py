@@ -54,9 +54,28 @@ class AppConfig:
                     w=int(d["w"]),
                     h=int(d["h"]),
                     enabled=bool(d.get("enabled", True)),
+                    monitor_id=str(d.get("monitor_id") or monitor_id),
                 )
             )
         return result
+
+    def get_all_regions(self, monitor_ids: list[str]) -> list[Region]:
+        """Load regions across all active monitors with continuous 1..N numbering."""
+        combined: list[Region] = []
+        for mid in monitor_ids:
+            for r in self.get_regions(mid):
+                r.index = len(combined) + 1
+                combined.append(r)
+        return combined
+
+    def set_all_regions(self, monitor_ids: list[str], regions: list[Region]) -> None:
+        """Persist regions grouped by monitor_id."""
+        grouped: dict[str, list[Region]] = {mid: [] for mid in monitor_ids}
+        for r in regions:
+            mid = r.monitor_id or (monitor_ids[0] if monitor_ids else "")
+            grouped.setdefault(mid, []).append(r)
+        for mid, items in grouped.items():
+            self.set_regions(mid, items)
 
     def set_regions(self, monitor_id: str, regions: list[Region]) -> None:
         self.regions_by_monitor[monitor_id] = [
@@ -69,6 +88,7 @@ class AppConfig:
                 "w": r.w,
                 "h": r.h,
                 "enabled": r.enabled,
+                "monitor_id": r.monitor_id or monitor_id,
             }
             for i, r in enumerate(regions)
         ]

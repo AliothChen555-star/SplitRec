@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QLabel, QPushButton, QVBoxLayout, QWidget
 
@@ -18,8 +18,7 @@ class PreviewWidget(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("preview_widget")
-        self.setMinimumHeight(210)
-        self.setMaximumHeight(240)
+        self.setFixedHeight(184)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
         self._screen_w: int = 1920
@@ -37,15 +36,15 @@ class PreviewWidget(QWidget):
         lay = QVBoxLayout(self._empty_box)
         lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lay.setSpacing(10)
-        lbl = QLabel("还没有录制区域", self._empty_box)
-        lbl.setProperty("role", "secondary")
-        lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        btn = QPushButton("框选第一个区域", self._empty_box)
-        btn.setObjectName("empty_pick_btn")
-        btn.setProperty("variant", "primary")
-        btn.clicked.connect(self.pick_requested.emit)
-        lay.addWidget(lbl)
-        lay.addWidget(btn, alignment=Qt.AlignmentFlag.AlignCenter)
+        self._empty_lbl = QLabel("还没有录制区域", self._empty_box)
+        self._empty_lbl.setProperty("role", "secondary")
+        self._empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_btn = QPushButton("框选第一个区域", self._empty_box)
+        self._empty_btn.setObjectName("empty_pick_btn")
+        self._empty_btn.setProperty("variant", "primary")
+        self._empty_btn.clicked.connect(self.pick_requested.emit)
+        lay.addWidget(self._empty_lbl)
+        lay.addWidget(self._empty_btn, alignment=Qt.AlignmentFlag.AlignCenter)
 
     def set_monitor_size(self, width: int, height: int) -> None:
         self._screen_w = max(2, width)
@@ -56,10 +55,25 @@ class PreviewWidget(QWidget):
         self._pixmap = pixmap
         self.update()
 
-    def set_regions(self, regions: list[Region], selected_id: str | None) -> None:
+    def set_regions(
+        self,
+        regions: list[Region],
+        selected_id: str | None,
+        total_region_count: int | None = None,
+    ) -> None:
         self._regions = list(regions)
         self._selected_id = selected_id
-        self._empty_box.setVisible(len(self._regions) == 0)
+        total = len(self._regions) if total_region_count is None else total_region_count
+        if len(self._regions) == 0:
+            if total > 0:
+                self._empty_lbl.setText(f"当前显示器暂无区域（其他屏已有 {total} 个区域）")
+                self._empty_btn.setText("在此屏添加区域")
+            else:
+                self._empty_lbl.setText("还没有录制区域")
+                self._empty_btn.setText("框选第一个区域")
+            self._empty_box.setVisible(True)
+        else:
+            self._empty_box.setVisible(False)
         self.update()
 
     def _draw_rect(self) -> QRectF:
@@ -120,7 +134,7 @@ class PreviewWidget(QWidget):
         mono = QFont("Cascadia Mono", 9)
         mono.setBold(True)
         p.setFont(mono)
-        for i, r in enumerate(self._regions):
+        for r in self._regions:
             rr = self._region_rect(r, canvas)
             selected = r.id == self._selected_id
             alpha = 255 if r.enabled else 90
@@ -135,13 +149,14 @@ class PreviewWidget(QWidget):
             badge = QRectF(rr.left(), rr.top(), 18, 18)
             p.fillRect(badge, QColor(255, 255, 255, alpha))
             p.setPen(QColor("#0F0F10"))
-            p.drawText(badge, Qt.AlignmentFlag.AlignCenter, str(i + 1))
+            p.drawText(badge, Qt.AlignmentFlag.AlignCenter, str(r.index))
 
-        # Subtle bottom-right resolution caption
+        # Subtle bottom-right resolution caption (right-aligned inside canvas)
         p.setPen(QColor("#A0A0A8"))
         p.setFont(QFont("Cascadia Mono", 8))
         p.drawText(
-            QPointF(canvas.right() - 78, canvas.bottom() - 6),
+            canvas.adjusted(0, 0, -6, -4),
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom,
             f"{self._screen_w}×{self._screen_h}",
         )
         p.end()

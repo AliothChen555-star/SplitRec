@@ -28,6 +28,7 @@ class Region:
     name: str = ""
     index: int = 1
     enabled: bool = True
+    monitor_id: str = ""
     id: str = field(default_factory=lambda: uuid4().hex[:8])
 
     def normalized(
@@ -54,6 +55,7 @@ class Region:
             w=w,
             h=h,
             enabled=self.enabled,
+            monitor_id=self.monitor_id,
         )
 
 

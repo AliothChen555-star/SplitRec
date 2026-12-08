@@ -55,7 +55,7 @@ def _scale_filter(profile: RecordingProfile) -> str:
 
 def build_recording_command(
     ffmpeg_path: str,
-    capture_spec: CaptureInputSpec,
+    capture_spec: CaptureInputSpec | dict[str, CaptureInputSpec],
     regions: list[Region],
     profile: RecordingProfile,
     encoders: list[str],
@@ -63,7 +63,7 @@ def build_recording_command(
     audio_input: LiveAudioInputSpec | None = None,
     max_frames: int | None = None,
 ) -> list[str]:
-    """Construct the exact FFmpeg argv for one-capture -> N synchronized region outputs."""
+    """Construct the exact FFmpeg argv for 1-or-more captures -> N synchronized region outputs."""
     if not regions:
         raise ValueError("At least one region is required.")
     if not (len(regions) == len(encoders) == len(output_paths)):
@@ -80,28 +80,50 @@ def build_recording_command(
         "pipe:1",
         "-y",
     ]
+    next_input_idx = 0
     if audio_input is not None:
         argv += audio_input.input_args
-    argv += capture_spec.pre_input_args
+        next_input_idx += 1
+
+    # Group region indices by monitor while preserving order of first appearance.
+    if isinstance(capture_spec, dict):
+        spec_map = capture_spec
+        default_key = next(iter(spec_map))
+        groups: dict[str, list[int]] = {}
+        for i, r in enumerate(regions):
+            key = r.monitor_id if r.monitor_id in spec_map else default_key
+            groups.setdefault(key, []).append(i)
+    else:
+        spec_map = {"__single__": capture_spec}
+        groups = {"__single__": list(range(len(regions)))}
 
     n = len(regions)
     scale = _scale_filter(profile)
     graph_parts: list[str] = []
 
-    if n == 1:
-        r = regions[0]
-        pix = encoder_filter_pix_fmt(encoders[0], profile)
-        graph_parts.append(
-            f"{capture_spec.filter_head},crop={r.w}:{r.h}:{r.x}:{r.y}{scale},format={pix}[v0]"
-        )
-    else:
-        split_labels = "".join(f"[s{i}]" for i in range(n))
-        graph_parts.append(f"{capture_spec.filter_head},split={n}{split_labels}")
-        for i, (r, enc) in enumerate(zip(regions, encoders, strict=True)):
-            pix = encoder_filter_pix_fmt(enc, profile)
-            graph_parts.append(
-                f"[s{i}]crop={r.w}:{r.h}:{r.x}:{r.y}{scale},format={pix}[v{i}]"
-            )
+    for m_idx, (mon_key, indices) in enumerate(groups.items()):
+        spec = spec_map[mon_key]
+        head = spec.filter_head
+        if spec.pre_input_args:
+            argv += spec.pre_input_args
+            head = head.replace("[0:v]", f"[{next_input_idx}:v]")
+            next_input_idx += 1
+
+        if len(indices) == 1:
+            gi = indices[0]
+            r = regions[gi]
+            pix = encoder_filter_pix_fmt(encoders[gi], profile)
+            graph_parts.append(f"{head},crop={r.w}:{r.h}:{r.x}:{r.y}{scale},format={pix}[v{gi}]")
+        else:
+            prefix = f"m{m_idx}_s" if len(groups) > 1 else "s"
+            split_labels = "".join(f"[{prefix}{j}]" for j in range(len(indices)))
+            graph_parts.append(f"{head},split={len(indices)}{split_labels}")
+            for j, gi in enumerate(indices):
+                r = regions[gi]
+                pix = encoder_filter_pix_fmt(encoders[gi], profile)
+                graph_parts.append(
+                    f"[{prefix}{j}]crop={r.w}:{r.h}:{r.x}:{r.y}{scale},format={pix}[v{gi}]"
+                )
 
     if audio_input is not None:
         if n == 1:

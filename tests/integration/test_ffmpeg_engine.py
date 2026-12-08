@@ -139,3 +139,50 @@ def test_engine_records_three_regions_in_sync_with_audio_remux(tmp_path: Path):
     # Temp MKVs and WAV must be cleaned up after verified MP4 remux.
     assert list(tmp_path.rglob("*.mkv")) == []
     assert not wav.exists()
+
+
+def test_engine_records_simultaneously_across_two_monitors(tmp_path: Path):
+    ff, fp = _locate_tools()
+    fake_probe = ProbeReport(
+        ffmpeg_version="integration",
+        os_name="Windows",
+        capabilities={"libx264": EncoderCapability("libx264", True, False, 0)},
+    )
+    engine = FfmpegEngine(
+        ffmpeg_path=ff,
+        source_builder=SyntheticCaptureSourceBuilder(duration_sec=1.5),
+        probe_report=fake_probe,
+    )
+    mon0 = MonitorInfo("mon0", "显示器 1", 1280, 720, 1.0, 0)
+    mon1 = MonitorInfo("mon1", "显示器 2", 1600, 900, 1.0, 1)
+    regions = [
+        Region(0, 0, 640, 360, name="屏1左", index=1, monitor_id="mon0"),
+        Region(640, 0, 640, 360, name="屏1右", index=2, monitor_id="mon0"),
+        Region(100, 100, 800, 600, name="屏2主", index=3, monitor_id="mon1"),
+    ]
+    cfg = SessionConfig(
+        monitor=mon0,
+        monitors={"mon0": mon0, "mon1": mon1},
+        regions=regions,
+        profile=RecordingProfile(
+            level=QualityLevel.STANDARD,
+            record_system_audio=False,
+            container="mp4",
+        ),
+        output_dir=tmp_path,
+    )
+    engine.start(cfg)
+    assert engine.wait_until_recording(timeout=10.0)
+    while engine._proc is not None and engine._proc.poll() is None:
+        time.sleep(0.05)
+
+    outputs = engine.stop()
+    assert len(outputs) == 3
+    expected = [(640, 360), (640, 360), (800, 600)]
+    counts = []
+    for out, (ew, eh) in zip(outputs, expected, strict=True):
+        info = _ffprobe_info(fp, out)
+        v = next(s for s in info["streams"] if s["codec_type"] == "video")
+        assert (v["width"], v["height"]) == (ew, eh)
+        counts.append(int(v["nb_read_frames"]))
+    assert len(set(counts)) == 1 and counts[0] == 45

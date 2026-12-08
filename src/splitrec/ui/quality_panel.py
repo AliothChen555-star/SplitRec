@@ -5,7 +5,6 @@ from __future__ import annotations
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QButtonGroup,
-    QCheckBox,
     QComboBox,
     QFormLayout,
     QFrame,
@@ -24,6 +23,7 @@ from splitrec.core.estimate import estimate_mb_per_minute
 from splitrec.core.models import QualityLevel, RecordingProfile, Region
 from splitrec.core.presets import effective_fps, get_preset
 from splitrec.ui.theme import make_icon
+from splitrec.ui.widgets import ToggleSwitch
 
 
 class QualityPanel(QWidget):
@@ -117,6 +117,7 @@ class QualityPanel(QWidget):
 
         self._tabs = QTabWidget(self._adv_container)
         self._tabs.setObjectName("advanced_tabs")
+        self._tabs.setFixedHeight(228)
         self._tabs.addTab(self._build_video_tab(), "视频编码")
         self._tabs.addTab(self._build_rate_tab(), "码率控制")
         self._tabs.addTab(self._build_frame_tab(), "画面采集")
@@ -145,6 +146,13 @@ class QualityPanel(QWidget):
         foot.addWidget(self._btn_save_preset)
         adv_lay.addLayout(foot)
         root.addWidget(self._adv_container)
+
+        # Prevent long QComboBox items from expanding the scroll area horizontally
+        for cmb in self._adv_container.findChildren(QComboBox):
+            cmb.setSizeAdjustPolicy(
+                QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+            )
+            cmb.setMinimumContentsLength(10)
 
         self.set_profile(self._profile)
 
@@ -303,15 +311,17 @@ class QualityPanel(QWidget):
         self._cmb_backend.currentIndexChanged.connect(self._on_adv_edited)
         f.addRow("采集方式", self._cmb_backend)
 
-        self._chk_mouse = QCheckBox("录制鼠标指针")
+        self._chk_mouse = ToggleSwitch(True)
         self._chk_mouse.setObjectName("adv_draw_mouse")
+        self._chk_mouse.setAccessibleName("录制鼠标指针")
         self._chk_mouse.toggled.connect(self._on_adv_edited)
-        f.addRow(self._chk_mouse)
+        f.addRow("录制鼠标指针", self._chk_mouse)
 
-        self._chk_flash = QCheckBox("开录时红框闪亮一下（约 1.5 秒自动隐藏）")
+        self._chk_flash = ToggleSwitch(True)
         self._chk_flash.setObjectName("adv_flash_border")
+        self._chk_flash.setAccessibleName("开录红框闪亮")
         self._chk_flash.toggled.connect(self._on_adv_edited)
-        f.addRow(self._chk_flash)
+        f.addRow("开录红框闪亮", self._chk_flash)
 
         self._spn_countdown = QSpinBox()
         self._spn_countdown.setObjectName("adv_countdown")
@@ -375,10 +385,11 @@ class QualityPanel(QWidget):
         self._edt_tpl.textEdited.connect(self._on_adv_edited)
         f.addRow("文件名模板", self._edt_tpl)
 
-        self._chk_subfolder = QCheckBox("每次录制新建独立子文件夹")
+        self._chk_subfolder = ToggleSwitch(True)
         self._chk_subfolder.setObjectName("adv_subfolder")
+        self._chk_subfolder.setAccessibleName("每次录制新建独立子文件夹")
         self._chk_subfolder.toggled.connect(self._on_adv_edited)
-        f.addRow(self._chk_subfolder)
+        f.addRow("独立子文件夹", self._chk_subfolder)
 
         self._spn_disk = QSpinBox()
         self._spn_disk.setObjectName("adv_min_disk_gb")

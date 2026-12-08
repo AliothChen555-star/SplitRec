@@ -90,7 +90,7 @@ class BorderFlashOverlay(QWidget):
         p.setFont(font)
 
         d = self._dpr
-        for i, r in enumerate(self._regions):
+        for r in self._regions:
             lr = QRectF(r.x / d, r.y / d, r.w / d, r.h / d)
             p.setPen(pen)
             p.setBrush(QColor(229, 57, 53, fill_u8))
@@ -99,5 +99,5 @@ class BorderFlashOverlay(QWidget):
             badge = QRectF(lr.left(), lr.top(), 20, 18)
             p.fillRect(badge, QColor(229, 57, 53, alpha_u8))
             p.setPen(QColor(255, 255, 255, alpha_u8))
-            p.drawText(badge, Qt.AlignmentFlag.AlignCenter, str(i + 1))
+            p.drawText(badge, Qt.AlignmentFlag.AlignCenter, str(r.index))
         p.end()

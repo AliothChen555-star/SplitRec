@@ -33,6 +33,12 @@ class SessionConfig:
     regions: list[Region]
     profile: RecordingProfile
     output_dir: Path
+    monitors: dict[str, MonitorInfo] | None = None
+
+    def resolved_monitors(self) -> dict[str, MonitorInfo]:
+        if self.monitors:
+            return dict(self.monitors)
+        return {self.monitor.id: self.monitor}
 
 
 class RecorderEngine(Protocol):

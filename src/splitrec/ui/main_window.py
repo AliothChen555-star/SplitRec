@@ -1,4 +1,4 @@
-"""SplitRec main window wiring preview, overlay, region list, quality panel and engine."""
+"""SplitRec main window: stable layout, ToggleSwitch, and multi-monitor simultaneous capture."""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ from typing import Any
 from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QCheckBox,
     QComboBox,
     QFileDialog,
     QFrame,
@@ -21,6 +20,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
@@ -41,10 +41,11 @@ from splitrec.ui.quality_panel import QualityPanel
 from splitrec.ui.region_list import RegionListWidget
 from splitrec.ui.region_overlay import RegionOverlay
 from splitrec.ui.theme import make_icon
+from splitrec.ui.widgets import ToggleSwitch
 
 
 class MainWindow(QMainWindow):
-    """Minimal main window following the vertical flow: Select -> Quality -> Record."""
+    """Minimal main window: fixed header + scrollable body + pinned bottom record dock."""
 
     _sig_engine_state = Signal(object)
     _sig_engine_progress = Signal(object)
@@ -61,8 +62,8 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setObjectName("main_window")
         self.setWindowTitle("SplitRec")
-        self.setMinimumWidth(468)
-        self.resize(476, 680)
+        self.setMinimumSize(500, 620)
+        self.resize(536, 752)
 
         self._config_path = config_path
         self._config = config if config is not None else load_config(config_path)
@@ -72,12 +73,15 @@ class MainWindow(QMainWindow):
         self._monitors: list[MonitorInfo] = self._screens.list_monitors()
         if not self._monitors:
             self._monitors = [MonitorInfo("default", "显示器 1 · 1920×1080", 1920, 1080, 1.0, 0)]
+        self._monitors_by_id: dict[str, MonitorInfo] = {m.id: m for m in self._monitors}
         self._monitor: MonitorInfo = self._pick_initial_monitor()
-        self._regions: list[Region] = self._config.get_regions(self._monitor.id)
+
+        # Unified region list across ALL connected monitors
+        self._regions: list[Region] = self._config.get_all_regions([m.id for m in self._monitors])
         self._selected_id: str | None = self._regions[0].id if self._regions else None
 
         self._overlay: RegionOverlay | None = None
-        self._border_flash = BorderFlashOverlay(self._excluder)
+        self._border_flashes: list[BorderFlashOverlay] = []
         self._mini_bar = MiniBar(self._excluder)
         self._mini_bar.stop_requested.connect(self.stop_recording)
         self._mini_bar.peek_borders_requested.connect(self._flash_current_borders)
@@ -120,69 +124,99 @@ class MainWindow(QMainWindow):
     def _build_ui(self) -> None:
         central = QWidget(self)
         self.setCentralWidget(central)
-        root = QVBoxLayout(central)
-        root.setContentsMargins(16, 12, 16, 16)
-        root.setSpacing(12)
+        outer = QVBoxLayout(central)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
-        # 1. Header: red brand dot + title + monitor picker
-        header = QHBoxLayout()
+        # ---- 1. Fixed Header ----
+        header_bar = QWidget(central)
+        header_bar.setFixedHeight(48)
+        header = QHBoxLayout(header_bar)
+        header.setContentsMargins(16, 8, 16, 8)
         header.setSpacing(8)
-        dot = QLabel(self)
+
+        dot = QLabel(header_bar)
         dot.setFixedSize(10, 10)
         dot.setStyleSheet("background: #E53935; border-radius: 5px;")
         header.addWidget(dot)
 
-        title = QLabel("SplitRec", self)
+        title = QLabel("SplitRec", header_bar)
         title.setProperty("role", "title")
         header.addWidget(title)
         header.addStretch()
 
-        self._cmb_monitor = QComboBox(self)
+        self._cmb_monitor = QComboBox(header_bar)
         self._cmb_monitor.setObjectName("monitor_selector")
+        self._cmb_monitor.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self._cmb_monitor.setMinimumContentsLength(16)
+        self._cmb_monitor.setMinimumWidth(210)
         for m in self._monitors:
             self._cmb_monitor.addItem(m.name, m.id)
         idx = self._cmb_monitor.findData(self._monitor.id)
         self._cmb_monitor.setCurrentIndex(max(0, idx))
         self._cmb_monitor.currentIndexChanged.connect(self._on_monitor_changed)
         header.addWidget(self._cmb_monitor)
-        root.addLayout(header)
+        outer.addWidget(header_bar)
+        outer.addWidget(self._divider())
 
-        # 2. Preview + toolbar + region list
-        self._preview = PreviewWidget(self)
+        # ---- 2. Scrollable Middle Body (prevents vertical window stretching) ----
+        scroll = QScrollArea(central)
+        scroll.setObjectName("main_body_scroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        body = QWidget(scroll)
+        root = QVBoxLayout(body)
+        root.setContentsMargins(16, 12, 16, 12)
+        root.setSpacing(10)
+
+        self._preview = PreviewWidget(body)
         self._preview.region_selected.connect(self._on_region_selected)
         self._preview.pick_requested.connect(self.open_region_overlay)
         root.addWidget(self._preview)
 
         tools = QHBoxLayout()
         tools.setSpacing(8)
-        self._btn_pick = QPushButton("框选区域", self)
+        self._btn_pick = QPushButton("框选区域", body)
         self._btn_pick.setObjectName("pick_regions_btn")
         self._btn_pick.setProperty("variant", "primary")
         self._btn_pick.setIcon(make_icon("crop", "#0F0F10", 15))
         self._btn_pick.clicked.connect(self.open_region_overlay)
         tools.addWidget(self._btn_pick)
 
-        self._btn_tpl = QPushButton("分屏模板", self)
+        self._btn_tpl = QPushButton("分屏模板", body)
         self._btn_tpl.setObjectName("template_menu_btn")
         self._btn_tpl.setIcon(make_icon("grid", "#FFFFFF", 15))
         tpl_menu = QMenu(self._btn_tpl)
         for tid, label in [
-            ("lr", "左右二分"),
-            ("tb", "上下二分"),
-            ("quad", "四宫格"),
-            ("tri", "三栏"),
-            ("portrait_9_16", "9:16 竖屏居中"),
-            ("full", "整屏单区域"),
-            ("clear", "清空区域"),
+            ("lr", "当前屏 · 左右二分"),
+            ("tb", "当前屏 · 上下二分"),
+            ("quad", "当前屏 · 四宫格"),
+            ("tri", "当前屏 · 三栏"),
+            ("portrait_9_16", "当前屏 · 9:16 竖屏居中"),
+            ("full", "当前屏 · 整屏单区域"),
         ]:
             act = tpl_menu.addAction(label)
             act.triggered.connect(lambda _=False, t=tid: self.apply_split_template(t))
+        tpl_menu.addSeparator()
+        act_clear_cur = tpl_menu.addAction("清空当前屏区域")
+        act_clear_cur.triggered.connect(lambda: self.apply_split_template("clear"))
+        act_clear_all = tpl_menu.addAction("清空全部显示器区域")
+        act_clear_all.triggered.connect(self.clear_all_regions)
         self._btn_tpl.setMenu(tpl_menu)
         tools.addWidget(self._btn_tpl)
         tools.addStretch()
+
+        self._lbl_region_summary = QLabel("", body)
+        self._lbl_region_summary.setObjectName("region_summary_label")
+        self._lbl_region_summary.setProperty("role", "muted")
+        tools.addWidget(self._lbl_region_summary)
         root.addLayout(tools)
 
-        self._region_list = RegionListWidget(self)
+        self._region_list = RegionListWidget(body)
         self._region_list.region_selected.connect(self._on_region_selected)
         self._region_list.region_changed.connect(self._on_region_edited)
         self._region_list.region_deleted.connect(self._on_region_deleted)
@@ -190,8 +224,7 @@ class MainWindow(QMainWindow):
 
         root.addWidget(self._divider())
 
-        # 3. Quality presets + comprehensive 5-tab Advanced Settings
-        self._quality = QualityPanel(self._config.profile, self)
+        self._quality = QualityPanel(self._config.profile, body)
         self._quality.set_audio_devices(WasapiLoopbackRecorder.list_devices())
         self._quality.profile_changed.connect(self._on_profile_changed)
         self._quality.save_custom_preset_requested.connect(self._on_save_custom_preset)
@@ -199,59 +232,80 @@ class MainWindow(QMainWindow):
 
         root.addWidget(self._divider())
 
-        # 4. System sound toggle + output folder
+        # System sound row with crisp pill ToggleSwitch + vector speaker icon
         sound_row = QHBoxLayout()
-        sound_row.setSpacing(8)
-        self._chk_sound = QCheckBox("录制系统声音", self)
-        self._chk_sound.setObjectName("system_sound_checkbox")
-        self._chk_sound.setChecked(self._config.profile.record_system_audio)
-        self._chk_sound.toggled.connect(self._on_sound_toggled)
-        sound_row.addWidget(self._chk_sound)
+        sound_row.setSpacing(10)
+        self._sw_sound = ToggleSwitch(self._config.profile.record_system_audio, body)
+        self._sw_sound.setObjectName("system_sound_toggle")
+        self._sw_sound.setAccessibleName("录制系统声音")
+        self._sw_sound.toggled.connect(self._on_sound_toggled)
+        sound_row.addWidget(self._sw_sound)
+
+        ico_vol = QLabel(body)
+        ico_vol.setPixmap(make_icon("volume", "#FFFFFF", 16).pixmap(16, 16))
+        ico_vol.setFixedSize(16, 16)
+        sound_row.addWidget(ico_vol)
+
+        lbl_sound = QLabel("系统声音", body)
+        sound_row.addWidget(lbl_sound)
         sound_row.addStretch()
+
         audio_ok = WasapiLoopbackRecorder.is_available()
         self._lbl_audio_note = QLabel(
-            "WASAPI 就绪" if audio_ok else "未安装 PyAudioWPatch（仅录画面）", self
+            "WASAPI 就绪" if audio_ok else "未安装 PyAudioWPatch（仅录画面）",
+            body,
         )
+        self._lbl_audio_note.setObjectName("audio_status_label")
         self._lbl_audio_note.setProperty("role", "muted")
         sound_row.addWidget(self._lbl_audio_note)
         root.addLayout(sound_row)
 
+        # Output folder row
         out_row = QHBoxLayout()
         out_row.setSpacing(8)
-        lbl_out = QLabel("保存到", self)
-        lbl_out.setProperty("role", "secondary")
-        out_row.addWidget(lbl_out)
-        self._lbl_path = QLabel(self._config.output_dir, self)
+        ico_dir = QLabel(body)
+        ico_dir.setPixmap(make_icon("folder", "#A0A0A8", 15).pixmap(15, 15))
+        ico_dir.setFixedSize(16, 16)
+        out_row.addWidget(ico_dir)
+
+        self._lbl_path = QLabel(self._config.output_dir, body)
         self._lbl_path.setObjectName("output_dir_label")
         self._lbl_path.setProperty("role", "mono")
         self._lbl_path.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         out_row.addWidget(self._lbl_path, 1)
-        btn_dir = QPushButton("更改", self)
+
+        btn_dir = QPushButton("更改", body)
         btn_dir.setObjectName("choose_output_dir_btn")
-        btn_dir.setIcon(make_icon("folder", "#FFFFFF", 14))
         btn_dir.clicked.connect(self._choose_output_dir)
         out_row.addWidget(btn_dir)
         root.addLayout(out_row)
 
-        root.addWidget(self._divider())
+        root.addStretch()
+        scroll.setWidget(body)
+        outer.addWidget(scroll, 1)
 
-        # 5. Primary red record button + hint
-        rec_box = QVBoxLayout()
+        # ---- 3. Pinned Bottom Record Dock ----
+        outer.addWidget(self._divider())
+        dock = QWidget(central)
+        dock.setFixedHeight(108)
+        rec_box = QVBoxLayout(dock)
+        rec_box.setContentsMargins(16, 12, 16, 12)
         rec_box.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        rec_box.setSpacing(8)
-        self._btn_rec = QPushButton(self)
+        rec_box.setSpacing(6)
+
+        self._btn_rec = QPushButton(dock)
         self._btn_rec.setObjectName("record_btn")
         self._btn_rec.setAccessibleName("开始录制")
         self._btn_rec.setProperty("variant", "rec")
         self._btn_rec.clicked.connect(self.toggle_recording)
         rec_box.addWidget(self._btn_rec, alignment=Qt.AlignmentFlag.AlignCenter)
 
-        self._lbl_rec_hint = QLabel("", self)
+        self._lbl_rec_hint = QLabel("", dock)
         self._lbl_rec_hint.setObjectName("record_hint")
         self._lbl_rec_hint.setProperty("role", "secondary")
         self._lbl_rec_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         rec_box.addWidget(self._lbl_rec_hint)
-        root.addLayout(rec_box)
+        outer.addWidget(dock)
 
     def _divider(self) -> QFrame:
         line = QFrame(self)
@@ -276,26 +330,59 @@ class MainWindow(QMainWindow):
         self.raise_()
 
     # ---- synchronization ----
+    def _reindex_regions(self) -> None:
+        for i, r in enumerate(self._regions):
+            r.index = i + 1
+            if not r.monitor_id:
+                r.monitor_id = self._monitor.id
+
+    def _regions_on_monitor(self, monitor_id: str) -> list[Region]:
+        return [r for r in self._regions if (r.monitor_id or self._monitor.id) == monitor_id]
+
+    def _active_monitor_count(self) -> int:
+        return len({r.monitor_id or self._monitor.id for r in self._regions if r.enabled})
+
     def _sync_all_views(self) -> None:
+        self._reindex_regions()
+        cur_mon_regions = self._regions_on_monitor(self._monitor.id)
+
         self._preview.set_monitor_size(self._monitor.width, self._monitor.height)
-        self._preview.set_regions(self._regions, self._selected_id)
+        self._preview.set_regions(
+            cur_mon_regions, self._selected_id, total_region_count=len(self._regions)
+        )
         self._region_list.set_regions(
-            self._regions, self._selected_id, self._monitor.width, self._monitor.height
+            self._regions,
+            self._selected_id,
+            self._monitors_by_id,
+            fallback_w=self._monitor.width,
+            fallback_h=self._monitor.height,
         )
         self._quality.set_regions(self._regions)
 
-        has_regions = any(r.enabled for r in self._regions)
-        self._btn_rec.setEnabled(has_regions and not self._recording)
+        enabled_count = sum(1 for r in self._regions if r.enabled)
+        mon_count = self._active_monitor_count()
+        if enabled_count == 0:
+            self._lbl_region_summary.setText("")
+        elif mon_count > 1:
+            self._lbl_region_summary.setText(f"{mon_count} 屏 · 共 {enabled_count} 个区域")
+        else:
+            self._lbl_region_summary.setText(f"共 {enabled_count} 个区域")
+
+        self._btn_rec.setEnabled(enabled_count > 0 and not self._recording)
         if self._recording:
             self._lbl_rec_hint.setText("正在录制中…")
-        elif has_regions:
-            self._lbl_rec_hint.setText(f"开始录制 · {self._config.hotkey_record}")
+        elif enabled_count > 0:
+            if mon_count > 1:
+                scope = f"{mon_count} 屏共 {enabled_count} 个区域"
+            else:
+                scope = f"{enabled_count} 个区域"
+            self._lbl_rec_hint.setText(f"开始录制 · {self._config.hotkey_record}（{scope}）")
         else:
             self._lbl_rec_hint.setText("先框选至少一个区域")
 
     def _persist(self) -> None:
         self._config.selected_monitor_id = self._monitor.id
-        self._config.set_regions(self._monitor.id, self._regions)
+        self._config.set_all_regions([m.id for m in self._monitors], self._regions)
         self._config.profile = self._quality.profile()
         save_config(self._config, self._config_path)
 
@@ -309,18 +396,21 @@ class MainWindow(QMainWindow):
     # ---- slots ----
     def _on_monitor_changed(self, _idx: int) -> None:
         mon_id = str(self._cmb_monitor.currentData())
-        for m in self._monitors:
-            if m.id == mon_id:
-                self._monitor = m
-                break
-        self._regions = self._config.get_regions(self._monitor.id)
-        self._selected_id = self._regions[0].id if self._regions else None
+        if mon_id in self._monitors_by_id:
+            self._monitor = self._monitors_by_id[mon_id]
         self._sync_all_views()
         self._refresh_preview_snapshot()
         self._persist()
 
     def _on_region_selected(self, region_id: str) -> None:
         self._selected_id = region_id
+        # Switch preview automatically if the clicked region lives on another monitor
+        for r in self._regions:
+            if r.id == region_id and r.monitor_id and r.monitor_id != self._monitor.id:
+                idx = self._cmb_monitor.findData(r.monitor_id)
+                if idx >= 0:
+                    self._cmb_monitor.setCurrentIndex(idx)
+                    return
         self._sync_all_views()
 
     def _on_region_edited(self, updated: Region) -> None:
@@ -328,22 +418,40 @@ class MainWindow(QMainWindow):
             if r.id == updated.id:
                 self._regions[i] = updated
                 break
-        self._preview.set_regions(self._regions, self._selected_id)
+        self._preview.set_regions(
+            self._regions_on_monitor(self._monitor.id),
+            self._selected_id,
+            total_region_count=len(self._regions),
+        )
         self._quality.set_regions(self._regions)
         self._persist()
 
     def _on_region_deleted(self, region_id: str) -> None:
         self._regions = [r for r in self._regions if r.id != region_id]
-        for i, r in enumerate(self._regions):
-            r.index = i + 1
         if self._selected_id == region_id:
             self._selected_id = self._regions[0].id if self._regions else None
         self._sync_all_views()
         self._persist()
 
     def apply_split_template(self, template_id: str) -> None:
-        self._regions = apply_template(template_id, self._monitor.width, self._monitor.height)
-        self._selected_id = self._regions[0].id if self._regions else None
+        """Apply template to the currently selected monitor while preserving other monitors."""
+        others = [
+            r for r in self._regions if (r.monitor_id or self._monitor.id) != self._monitor.id
+        ]
+        created = apply_template(
+            template_id,
+            self._monitor.width,
+            self._monitor.height,
+            monitor_id=self._monitor.id,
+        )
+        self._regions = others + created
+        self._selected_id = created[0].id if created else (others[0].id if others else None)
+        self._sync_all_views()
+        self._persist()
+
+    def clear_all_regions(self) -> None:
+        self._regions = []
+        self._selected_id = None
         self._sync_all_views()
         self._persist()
 
@@ -354,20 +462,23 @@ class MainWindow(QMainWindow):
         if screen is None:
             return
         self.hide()
-        # Let hide paint settle before grabbing the frozen screenshot
-        QTimer.singleShot(120, lambda: self._launch_overlay(screen))
+        QTimer.singleShot(120, lambda: self._launch_overlay(screen, self._monitor.id))
 
-    def _launch_overlay(self, screen: Any) -> None:
-        ov = RegionOverlay(screen, existing=self._regions)
-        ov.confirmed.connect(self._on_overlay_confirmed)
+    def _launch_overlay(self, screen: Any, monitor_id: str) -> None:
+        cur_regions = self._regions_on_monitor(monitor_id)
+        ov = RegionOverlay(screen, existing=cur_regions, monitor_id=monitor_id)
+        ov.confirmed.connect(lambda regs: self._on_overlay_confirmed(monitor_id, regs))
         ov.cancelled.connect(self._on_overlay_cancelled)
         self._overlay = ov
         ov.show()
 
-    def _on_overlay_confirmed(self, regions: list[Region]) -> None:
+    def _on_overlay_confirmed(self, monitor_id: str, new_for_mon: list[Region]) -> None:
         self._overlay = None
-        self._regions = regions
-        self._selected_id = regions[0].id if regions else None
+        others = [r for r in self._regions if (r.monitor_id or self._monitor.id) != monitor_id]
+        for r in new_for_mon:
+            r.monitor_id = monitor_id
+        self._regions = others + new_for_mon
+        self._selected_id = new_for_mon[0].id if new_for_mon else (others[0].id if others else None)
         self._sync_all_views()
         self._persist()
         self._activate_window()
@@ -386,7 +497,7 @@ class MainWindow(QMainWindow):
         self._quality.set_regions(self._regions)
         self._persist()
 
-    def _on_save_custom_preset(self, profile: RecordingProfile) -> None:
+    def _on_save_custom_preset(self, _profile: RecordingProfile) -> None:
         name, ok = QInputDialog.getText(self, "另存为我的预设", "预设名称：")
         if ok and name.strip():
             self._config.custom_presets[name.strip()] = self._config.to_dict()["profile"]
@@ -474,6 +585,7 @@ class MainWindow(QMainWindow):
             regions=list(self._regions),
             profile=self._quality.profile(),
             output_dir=Path(self._config.output_dir),
+            monitors=dict(self._monitors_by_id),
         )
         self._mini_bar.set_region_count(sum(1 for r in self._regions if r.enabled))
         self._mini_bar.set_elapsed(0)
@@ -502,9 +614,24 @@ class MainWindow(QMainWindow):
         self._mini_bar.show()
 
     def _flash_current_borders(self) -> None:
-        screen = self._screens.find_qscreen(self._monitor.id)
-        if screen is not None:
-            self._border_flash.flash(screen, self._regions)
+        """Flash red borders simultaneously on every monitor that has enabled regions."""
+        for old in self._border_flashes:
+            old.hide()
+            old.deleteLater()
+        self._border_flashes.clear()
+
+        grouped: dict[str, list[Region]] = {}
+        for r in self._regions:
+            if r.enabled:
+                mid = r.monitor_id or self._monitor.id
+                grouped.setdefault(mid, []).append(r)
+
+        for mid, regs in grouped.items():
+            screen = self._screens.find_qscreen(mid)
+            if screen is not None:
+                ov = BorderFlashOverlay(self._excluder)
+                ov.flash(screen, regs)
+                self._border_flashes.append(ov)
 
     def _check_disk_space_during_recording(self) -> None:
         if self._recording and not self._has_enough_disk_space():
@@ -569,6 +696,8 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:  # type: ignore[override]
         if self._recording:
             self.stop_recording()
+        for ov in self._border_flashes:
+            ov.close()
         self._persist()
         self._tray.hide()
         super().closeEvent(event)
