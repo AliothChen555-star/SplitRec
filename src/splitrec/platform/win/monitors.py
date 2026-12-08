@@ -7,11 +7,15 @@ from PySide6.QtGui import QGuiApplication, QScreen
 from splitrec.core.models import MonitorInfo
 
 
+def _snap_even(value: float) -> int:
+    return max(2, round(value / 2.0) * 2)
+
+
 def screen_to_monitor_info(screen: QScreen, index: int) -> MonitorInfo:
     geo = screen.geometry()
     dpr = float(screen.devicePixelRatio() or 1.0)
-    phys_w = round(geo.width() * dpr)
-    phys_h = round(geo.height() * dpr)
+    phys_w = _snap_even(geo.width() * dpr)
+    phys_h = _snap_even(geo.height() * dpr)
     serial = screen.serialNumber() or screen.model() or str(index)
     mon_id = f"{screen.name()}|{serial}|{phys_w}x{phys_h}"
     label = f"显示器 {index + 1} · {phys_w}×{phys_h}"

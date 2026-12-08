@@ -628,9 +628,11 @@ class MainWindow(QMainWindow):
 
         for mid, regs in grouped.items():
             screen = self._screens.find_qscreen(mid)
+            mon = self._monitors_by_id.get(mid)
             if screen is not None:
                 ov = BorderFlashOverlay(self._excluder)
-                ov.flash(screen, regs)
+                phys = (mon.width, mon.height) if mon is not None else None
+                ov.flash(screen, regs, phys_size=phys)
                 self._border_flashes.append(ov)
 
     def _check_disk_space_during_recording(self) -> None:

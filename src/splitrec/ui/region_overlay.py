@@ -50,13 +50,17 @@ class RegionOverlay(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setCursor(Qt.CursorShape.CrossCursor)
 
+        self._screen = screen
         self._dpr = float(screen.devicePixelRatio() or 1.0)
         self._min_size = min_size
         self._monitor_id = monitor_id
         self._shot: QPixmap = screen.grabWindow(0)
         self._shot_image: QImage = self._shot.toImage()
         self._bounds = QRect(0, 0, self._shot.width(), self._shot.height())
-        self.setGeometry(screen.geometry())
+
+        # Bind to the target QScreen BEFORE setting geometry so Windows creates the window
+        # directly at the target monitor's DPI without cross-DPI rescaling drift.
+        self._apply_target_screen_geometry()
 
         self._regions: list[Region] = [
             Region(
@@ -130,6 +134,13 @@ class RegionOverlay(QWidget):
         bar.adjustSize()
         return bar
 
+    def _apply_target_screen_geometry(self) -> None:
+        self.winId()
+        wh = self.windowHandle()
+        if wh is not None and hasattr(self._screen, "virtualGeometry"):
+            wh.setScreen(self._screen)
+        self.setGeometry(self._screen.geometry())
+
     def _position_toolbar(self) -> None:
         self._toolbar.adjustSize()
         x = max(12, (self.width() - self._toolbar.width()) // 2)
@@ -140,16 +151,22 @@ class RegionOverlay(QWidget):
         super().resizeEvent(event)
         self._position_toolbar()
 
-    # ---- coordinate conversions (screen-local) ----
+    # ---- coordinate conversions (exact ratio between widget rect and physical screenshot) ----
+    def _scale_xy(self) -> tuple[float, float]:
+        sx = self._bounds.width() / max(1, self.width())
+        sy = self._bounds.height() / max(1, self.height())
+        return sx, sy
+
     def _to_phys(self, p: QPointF) -> QPoint:
+        sx, sy = self._scale_xy()
         return QPoint(
-            max(0, min(self._bounds.width(), round(p.x() * self._dpr))),
-            max(0, min(self._bounds.height(), round(p.y() * self._dpr))),
+            max(0, min(self._bounds.width(), round(p.x() * sx))),
+            max(0, min(self._bounds.height(), round(p.y() * sy))),
         )
 
     def _to_logical(self, r: Region) -> QRectF:
-        d = self._dpr
-        return QRectF(r.x / d, r.y / d, r.w / d, r.h / d)
+        sx, sy = self._scale_xy()
+        return QRectF(r.x / sx, r.y / sy, r.w / sx, r.h / sy)
 
     @staticmethod
     def _handles(lr: QRectF) -> dict[str, QPointF]:
@@ -410,13 +427,15 @@ class RegionOverlay(QWidget):
 
     def showEvent(self, e) -> None:  # type: ignore[override]
         super().showEvent(e)
+        self._apply_target_screen_geometry()
+        self._position_toolbar()
         self.activateWindow()
         self.raise_()
 
     # ---- painting ----
     def paintEvent(self, _e) -> None:  # type: ignore[override]
         p = QPainter(self)
-        p.drawPixmap(self.rect(), self._shot)
+        p.drawPixmap(QRectF(self.rect()), self._shot, QRectF(self._shot.rect()))
 
         mask = QPainterPath()
         mask.addRect(QRectF(self.rect()))
@@ -477,7 +496,8 @@ class RegionOverlay(QWidget):
         if self._hover_phys is None or self._shot_image.isNull():
             return
         px, py = self._hover_phys.x(), self._hover_phys.y()
-        lx, ly = px / self._dpr, py / self._dpr
+        sx, sy = self._scale_xy()
+        lx, ly = px / sx, py / sy
         box = 120
         ox = lx + 20 if lx + 20 + box < self.width() else lx - 20 - box
         oy = ly + 20 if ly + 20 + box + 24 < self.height() else ly - 44 - box

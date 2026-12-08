@@ -17,6 +17,7 @@ from splitrec.platform.win.hotkeys import parse_shortcut
 from splitrec.ui.border_flash import BorderFlashOverlay
 from splitrec.ui.main_window import MainWindow
 from splitrec.ui.mini_bar import MiniBar
+from splitrec.ui.preview_widget import PreviewWidget
 from splitrec.ui.region_overlay import RegionOverlay
 from splitrec.ui.widgets import ToggleSwitch
 
@@ -39,6 +40,7 @@ class FakeScreen:
     def grabWindow(self, _wid: int) -> QPixmap:
         pm = QPixmap(self._w, self._h)
         pm.fill(QColor("#223344"))
+        pm.setDevicePixelRatio(self._dpr)
         return pm
 
 
@@ -211,3 +213,41 @@ def test_multi_monitor_regions_coexist_and_window_height_stays_stable(qtbot, tmp
         assert win.height() == initial_h
     qtbot.mouseClick(adv_btn, Qt.MouseButton.LeftButton)
     assert win.height() == initial_h
+
+
+def test_mixed_dpi_preview_and_overlay_fill_full_canvas_not_top_left(qtbot):
+    """Regression: 150% DPR 2560x1440 snapshot on 100% DPR window must fill 100% of canvas."""
+    green = QColor("#00CC44")
+    pm = QPixmap(2560, 1440)
+    pm.fill(green)
+    pm.setDevicePixelRatio(1.5)
+
+    preview = PreviewWidget()
+    qtbot.addWidget(preview)
+    preview.resize(460, 184)
+    preview.set_monitor_size(2560, 1440)
+    preview.set_regions([Region(0, 0, 1280, 720, index=1)], None)
+    preview.set_snapshot(pm)
+    preview.show()
+
+    img = preview.grab().toImage()
+    canvas = preview._draw_rect()
+    # Sample bottom-right quadrant (85%, 85%): would be dark #1A1A1C if shrunk by 1/1.5!
+    sx = int(canvas.left() + canvas.width() * 0.85)
+    sy = int(canvas.top() + canvas.height() * 0.85)
+    sample = img.pixelColor(sx, sy)
+    assert sample.green() > 160 and sample.red() < 40, f"Preview shrunk! Got {sample.name()}"
+
+    # Also verify RegionOverlay with fractional 1707x960 logical <-> 2560x1440 physical (150% DPR)
+    class HiDpiScreen(FakeScreen):
+        def grabWindow(self, _wid: int) -> QPixmap:
+            return pm
+
+    ov = RegionOverlay(HiDpiScreen(1.5, 2560, 1440), existing=[Region(0, 0, 2560, 1440, index=1)])
+    qtbot.addWidget(ov)
+    ov.show()
+    ov_img = ov.grab().toImage()
+    ov_sample = ov_img.pixelColor(int(ov.width() * 0.85), int(ov.height() * 0.85))
+    assert ov_sample.green() > 160 and ov_sample.red() < 40, (
+        f"Overlay shrunk! Got {ov_sample.name()}"
+    )

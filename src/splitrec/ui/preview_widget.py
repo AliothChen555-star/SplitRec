@@ -116,16 +116,21 @@ class PreviewWidget(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         canvas = self._draw_rect()
 
-        # Background frame
+        # Background frame: explicitly set target DPR so a high-DPI monitor snapshot
+        # (e.g. 150%/200% grabWindow) NEVER shrinks into the top-left corner on a 100% window.
         p.fillRect(canvas, QColor("#1A1A1C"))
         if self._pixmap is not None and not self._pixmap.isNull():
+            widget_dpr = float(self.devicePixelRatioF() or 1.0)
+            target_w = max(1, round(canvas.width() * widget_dpr))
+            target_h = max(1, round(canvas.height() * widget_dpr))
             scaled = self._pixmap.scaled(
-                int(canvas.width()),
-                int(canvas.height()),
+                target_w,
+                target_h,
                 Qt.AspectRatioMode.IgnoreAspectRatio,
                 Qt.TransformationMode.SmoothTransformation,
             )
-            p.drawPixmap(int(canvas.left()), int(canvas.top()), scaled)
+            scaled.setDevicePixelRatio(widget_dpr)
+            p.drawPixmap(canvas.toRect(), scaled)
 
         p.setPen(QPen(QColor("#2E2E32"), 1))
         p.setBrush(Qt.BrushStyle.NoBrush)

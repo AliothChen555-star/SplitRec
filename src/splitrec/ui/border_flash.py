@@ -37,7 +37,9 @@ class BorderFlashOverlay(QWidget):
 
         self._excluder = excluder or WinCaptureExcluder()
         self._duration_ms = max(200, duration_ms)
-        self._dpr: float = 1.0
+        self._screen: Any = None
+        self._phys_w: int = 1920
+        self._phys_h: int = 1080
         self._regions: list[Region] = []
         self._elapsed_ms: int = 0
         self._alpha: float = 0.0
@@ -46,16 +48,33 @@ class BorderFlashOverlay(QWidget):
         self._timer.setInterval(30)
         self._timer.timeout.connect(self._tick)
 
-    def flash(self, screen: Any, regions: list[Region]) -> None:
+    def flash(
+        self,
+        screen: Any,
+        regions: list[Region],
+        phys_size: tuple[int, int] | None = None,
+    ) -> None:
         """Display red borders on `screen` for ~1.5s and fade out automatically."""
-        self._dpr = float(screen.devicePixelRatio() or 1.0)
+        self._screen = screen
+        dpr = float(screen.devicePixelRatio() or 1.0)
+        geo = screen.geometry()
+        if phys_size is not None:
+            self._phys_w, self._phys_h = max(2, phys_size[0]), max(2, phys_size[1])
+        else:
+            self._phys_w = max(2, round(geo.width() * dpr / 2.0) * 2)
+            self._phys_h = max(2, round(geo.height() * dpr / 2.0) * 2)
         self._regions = [r for r in regions if r.enabled]
         if not self._regions:
             return
-        self.setGeometry(screen.geometry())
+        self.winId()
+        wh = self.windowHandle()
+        if wh is not None and hasattr(screen, "virtualGeometry"):
+            wh.setScreen(screen)
+        self.setGeometry(geo)
         self._elapsed_ms = 0
         self._alpha = 1.0
         self.show()
+        self.setGeometry(geo)
         self._excluder.exclude_window(self)
         self.update()
         self._timer.start()
@@ -89,9 +108,10 @@ class BorderFlashOverlay(QWidget):
         font.setBold(True)
         p.setFont(font)
 
-        d = self._dpr
+        sx = self._phys_w / max(1, self.width())
+        sy = self._phys_h / max(1, self.height())
         for r in self._regions:
-            lr = QRectF(r.x / d, r.y / d, r.w / d, r.h / d)
+            lr = QRectF(r.x / sx, r.y / sy, r.w / sx, r.h / sy)
             p.setPen(pen)
             p.setBrush(QColor(229, 57, 53, fill_u8))
             p.drawRect(lr)
