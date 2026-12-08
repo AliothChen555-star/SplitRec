@@ -13,8 +13,11 @@ from splitrec.core.encoder_probe import (
     assign_encoders_for_regions,
 )
 from splitrec.core.ffmpeg_cmd import (
+    AudioTrackSpec,
     LiveAudioInputSpec,
+    MuxAudioInput,
     build_audio_encode_command,
+    build_audio_mix_command,
     build_recording_command,
     build_remux_command,
     format_output_stem,
@@ -187,3 +190,37 @@ def test_multi_monitor_builds_one_filter_graph_with_two_ddagrabs():
     assert "ddagrab=output_idx=1" in fc
     assert "split=2[m0_s0][m0_s1]" in fc
     assert "[v0]" in argv and "[v1]" in argv and "[v2]" in argv
+
+
+def test_audio_volume_mix_and_separate_remux_commands():
+    enc = build_audio_encode_command(
+        "ffmpeg", Path("sys.wav"), Path("sys.m4a"), volume_percent=150
+    )
+    assert "-af" in enc
+    af = enc[enc.index("-af") + 1]
+    assert "volume=1.50" in af and "alimiter" in af
+
+    mix = build_audio_mix_command(
+        "ffmpeg",
+        [
+            AudioTrackSpec(Path("sys.wav"), "System Audio", volume_percent=80, offset_sec=0.0),
+            AudioTrackSpec(Path("mic.wav"), "Microphone", volume_percent=130, offset_sec=0.05),
+        ],
+        Path("mixed.m4a"),
+    )
+    fc = mix[mix.index("-filter_complex") + 1]
+    assert "volume=0.80" in fc
+    assert "adelay=50:all=1,volume=1.30" in fc
+    assert "amix=inputs=2" in fc
+
+    sep = build_remux_command(
+        "ffmpeg",
+        Path("r1.mkv"),
+        Path("r1.mp4"),
+        audio_tracks=[
+            MuxAudioInput(Path("sys.m4a"), title="System Audio", offset_sec=0.0),
+            MuxAudioInput(Path("mic.m4a"), title="Microphone", offset_sec=0.02),
+        ],
+    )
+    assert sep.count("-map") == 3
+    assert "title=System Audio" in sep and "title=Microphone" in sep

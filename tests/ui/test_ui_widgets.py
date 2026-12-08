@@ -9,7 +9,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtGui import QColor, QPixmap
-from PySide6.QtWidgets import QComboBox, QLabel, QPushButton, QSpinBox, QTabWidget
+from PySide6.QtWidgets import QComboBox, QLabel, QPushButton, QSlider, QSpinBox, QTabWidget
 
 from splitrec.core.config import AppConfig
 from splitrec.core.models import MonitorInfo, QualityLevel, Region
@@ -195,17 +195,30 @@ def test_multi_monitor_regions_coexist_and_window_height_stays_stable(qtbot, tmp
     hint = win.findChild(QLabel, "record_hint")
     assert hint is not None and "2 屏共 4 个区域" in hint.text()
 
-    # Toggle system sound ToggleSwitch + AudioLevelMeter
-    sw = win.findChild(ToggleSwitch, "system_sound_toggle")
-    meter = win.findChild(AudioLevelMeter, "audio_level_meter")
-    assert sw is not None and sw.isChecked()
-    assert meter is not None
-    meter.set_level(0.75)
-    assert meter.level() == 0.75
-    meter.grab()
-    qtbot.mouseClick(sw, Qt.MouseButton.LeftButton)
-    assert not sw.isChecked()
-    assert meter.level() == 0.0
+    # Toggle system sound & mic ToggleSwitches + volume sliders + AudioLevelMeters
+    sys_sw = win.findChild(ToggleSwitch, "system_sound_toggle")
+    sys_meter = win.findChild(AudioLevelMeter, "system_sound_level_meter")
+    sys_vol = win.findChild(QSlider, "system_sound_volume_slider")
+    mic_sw = win.findChild(ToggleSwitch, "mic_audio_toggle")
+    mic_vol = win.findChild(QSlider, "mic_audio_volume_slider")
+    assert sys_sw is not None and sys_sw.isChecked()
+    assert sys_meter is not None and sys_vol is not None
+    assert mic_sw is not None and not mic_sw.isChecked() and mic_vol is not None
+
+    sys_vol.setValue(140)
+    assert win._quality.profile().system_audio_volume == 140
+
+    qtbot.mouseClick(mic_sw, Qt.MouseButton.LeftButton)
+    assert mic_sw.isChecked() and win._quality.profile().record_mic_audio is True
+    mic_vol.setValue(80)
+    assert win._quality.profile().mic_volume == 80
+
+    sys_meter.set_level(0.75)
+    assert sys_meter.level() == 0.75
+    sys_meter.grab()
+    qtbot.mouseClick(sys_sw, Qt.MouseButton.LeftButton)
+    assert not sys_sw.isChecked()
+    assert sys_meter.level() == 0.0
     assert win._quality.profile().record_system_audio is False
 
     # Open Advanced Settings and click through all 5 tabs -> window height MUST NOT stretch!

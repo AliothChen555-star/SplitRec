@@ -32,8 +32,14 @@ from splitrec.core.templates import apply_template
 from splitrec.engine.base import EngineState, RecordingProgress, SessionConfig
 from splitrec.engine.ffmpeg_engine import FfmpegEngine
 from splitrec.platform.win.capture_exclude import WinCaptureExcluder
-from splitrec.platform.win.loopback import WasapiLevelMonitor, WasapiLoopbackRecorder
+from splitrec.platform.win.loopback import (
+    MicAudioRecorder,
+    MicLevelMonitor,
+    WasapiLevelMonitor,
+    WasapiLoopbackRecorder,
+)
 from splitrec.platform.win.monitors import QtScreenProvider
+from splitrec.ui.audio_panel import AudioPanel
 from splitrec.ui.border_flash import BorderFlashOverlay
 from splitrec.ui.mini_bar import MiniBar
 from splitrec.ui.preview_widget import PreviewWidget
@@ -41,7 +47,6 @@ from splitrec.ui.quality_panel import QualityPanel
 from splitrec.ui.region_list import RegionListWidget
 from splitrec.ui.region_overlay import RegionOverlay
 from splitrec.ui.theme import make_icon
-from splitrec.ui.widgets import AudioLevelMeter, ToggleSwitch
 
 
 class MainWindow(QMainWindow):
@@ -63,7 +68,7 @@ class MainWindow(QMainWindow):
         self.setObjectName("main_window")
         self.setWindowTitle("SplitRec")
         self.setMinimumSize(500, 620)
-        self.resize(536, 752)
+        self.resize(540, 820)
 
         self._config_path = config_path
         self._config = config if config is not None else load_config(config_path)
@@ -91,8 +96,10 @@ class MainWindow(QMainWindow):
         self._last_saved_dir: Path | None = None
         self._countdown_left = 0
         self._enable_live_preview = enable_live_preview
-        self._level_monitor = WasapiLevelMonitor()
-        self._audio_device_monitoring = self._config.profile.audio_device
+        self._sys_level_monitor = WasapiLevelMonitor()
+        self._mic_level_monitor = MicLevelMonitor()
+        self._monitored_sys_key: tuple[bool, str] = (False, "")
+        self._monitored_mic_key: tuple[bool, str] = (False, "")
 
         self._sig_engine_state.connect(self._on_engine_state)
         self._sig_engine_progress.connect(self._on_engine_progress)
@@ -234,42 +241,19 @@ class MainWindow(QMainWindow):
         root.addWidget(self._divider())
 
         self._quality = QualityPanel(self._config.profile, body)
-        self._quality.set_audio_devices(WasapiLoopbackRecorder.list_devices())
         self._quality.profile_changed.connect(self._on_profile_changed)
         self._quality.save_custom_preset_requested.connect(self._on_save_custom_preset)
         root.addWidget(self._quality)
 
         root.addWidget(self._divider())
 
-        # System sound row with crisp pill ToggleSwitch + vector speaker icon
-        sound_row = QHBoxLayout()
-        sound_row.setSpacing(10)
-        self._sw_sound = ToggleSwitch(self._config.profile.record_system_audio, body)
-        self._sw_sound.setObjectName("system_sound_toggle")
-        self._sw_sound.setAccessibleName("录制系统声音")
-        self._sw_sound.toggled.connect(self._on_sound_toggled)
-        sound_row.addWidget(self._sw_sound)
-
-        ico_vol = QLabel(body)
-        ico_vol.setPixmap(make_icon("volume", "#FFFFFF", 16).pixmap(16, 16))
-        ico_vol.setFixedSize(16, 16)
-        sound_row.addWidget(ico_vol)
-
-        lbl_sound = QLabel("系统声音", body)
-        sound_row.addWidget(lbl_sound)
-        sound_row.addStretch()
-
-        self._audio_meter = AudioLevelMeter(bars=10, parent=body)
-        self._audio_meter.set_active(self._config.profile.record_system_audio)
-        sound_row.addWidget(self._audio_meter)
-
-        audio_ok = WasapiLoopbackRecorder.is_available()
-        self._lbl_audio_note = QLabel("未安装音频依赖" if not audio_ok else "", body)
-        self._lbl_audio_note.setObjectName("audio_status_label")
-        self._lbl_audio_note.setProperty("role", "muted")
-        self._lbl_audio_note.setVisible(not audio_ok)
-        sound_row.addWidget(self._lbl_audio_note)
-        root.addLayout(sound_row)
+        # Dual-channel audio panel (System Sound + Microphone with device picker, volume & meters)
+        self._audio_panel = AudioPanel(body)
+        self._refresh_audio_devices()
+        self._audio_panel.load_from_profile(self._config.profile)
+        self._audio_panel.audio_changed.connect(self._on_audio_changed)
+        self._audio_panel.refresh_devices_requested.connect(self._refresh_audio_devices)
+        root.addWidget(self._audio_panel)
 
         # Output folder row
         out_row = QHBoxLayout()
@@ -500,39 +484,58 @@ class MainWindow(QMainWindow):
 
     def _on_profile_changed(self, profile: RecordingProfile) -> None:
         self._config.profile = profile
-        if profile.audio_device != self._audio_device_monitoring:
-            self._audio_device_monitoring = profile.audio_device
-            self._sync_audio_monitor()
+        self._audio_panel.load_from_profile(profile)
+        self._sync_audio_monitor()
         self._persist()
 
-    def _on_sound_toggled(self, checked: bool) -> None:
+    def _refresh_audio_devices(self) -> None:
+        sys_devs = WasapiLoopbackRecorder.list_devices()
+        mic_devs = MicAudioRecorder.list_devices()
+        self._audio_panel.set_devices(sys_devs, mic_devs, self._quality.profile())
+
+    def _on_audio_changed(self) -> None:
         prof = self._quality.profile()
-        prof.record_system_audio = checked
-        self._audio_meter.set_active(checked)
+        self._audio_panel.write_to_profile(prof)
         self._sync_audio_monitor()
         self._quality.set_regions(self._regions)
         self._persist()
 
     def _sync_audio_monitor(self) -> None:
-        want = (
+        can_monitor = (
             self._enable_live_preview
             and not self._recording
-            and self._quality.profile().record_system_audio
             and WasapiLoopbackRecorder.is_available()
         )
-        if want:
-            if self._level_monitor.start(self._quality.profile().audio_device):
-                self._meter_timer.start()
+        prof = self._quality.profile()
+        want_sys = (can_monitor and prof.record_system_audio, prof.audio_device)
+        want_mic = (can_monitor and prof.record_mic_audio, prof.mic_device)
+
+        if want_sys != self._monitored_sys_key:
+            self._monitored_sys_key = want_sys
+            if want_sys[0]:
+                self._sys_level_monitor.start(want_sys[1])
             else:
-                self._meter_timer.stop()
-                self._audio_meter.set_level(0.0)
+                self._sys_level_monitor.stop()
+
+        if want_mic != self._monitored_mic_key:
+            self._monitored_mic_key = want_mic
+            if want_mic[0]:
+                self._mic_level_monitor.start(want_mic[1])
+            else:
+                self._mic_level_monitor.stop()
+
+        if want_sys[0] or want_mic[0]:
+            if not self._meter_timer.isActive():
+                self._meter_timer.start()
         else:
             self._meter_timer.stop()
-            self._level_monitor.stop()
-            self._audio_meter.set_level(0.0)
+            self._audio_panel.set_levels(0.0, 0.0)
 
     def _tick_audio_meter(self) -> None:
-        self._audio_meter.set_level(self._level_monitor.read_level())
+        self._audio_panel.set_levels(
+            self._sys_level_monitor.read_level(),
+            self._mic_level_monitor.read_level(),
+        )
 
     def _on_save_custom_preset(self, _profile: RecordingProfile) -> None:
         name, ok = QInputDialog.getText(self, "另存为我的预设", "预设名称：")
@@ -738,7 +741,8 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
         self._meter_timer.stop()
-        self._level_monitor.stop()
+        self._sys_level_monitor.stop()
+        self._mic_level_monitor.stop()
         if self._recording:
             self.stop_recording()
         for ov in self._border_flashes:

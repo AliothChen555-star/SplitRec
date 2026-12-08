@@ -338,11 +338,12 @@ class QualityPanel(QWidget):
         f.setContentsMargins(12, 10, 12, 10)
         f.setSpacing(8)
 
-        self._cmb_adev = QComboBox()
-        self._cmb_adev.setObjectName("adv_audio_device")
-        self._cmb_adev.addItem("跟随默认播放设备", "default")
-        self._cmb_adev.currentIndexChanged.connect(self._on_adv_edited)
-        f.addRow("系统声音设备", self._cmb_adev)
+        self._cmb_track_mode = QComboBox()
+        self._cmb_track_mode.setObjectName("adv_audio_track_mode")
+        self._cmb_track_mode.addItem("混音为单条音轨（通用推荐）", "mixed")
+        self._cmb_track_mode.addItem("保存为独立多音轨（便于剪辑）", "separate")
+        self._cmb_track_mode.currentIndexChanged.connect(self._on_adv_edited)
+        f.addRow("多音源输出", self._cmb_track_mode)
 
         self._cmb_asr = QComboBox()
         self._cmb_asr.setObjectName("adv_audio_rate")
@@ -401,17 +402,6 @@ class QualityPanel(QWidget):
         return w
 
     # ---- public API ----
-    def set_audio_devices(self, devices: list[tuple[str, str]]) -> None:
-        self._syncing = True
-        cur = self._profile.audio_device
-        self._cmb_adev.clear()
-        self._cmb_adev.addItem("跟随默认播放设备", "default")
-        for _idx, name in devices:
-            self._cmb_adev.addItem(name, name)
-        idx = self._cmb_adev.findData(cur)
-        self._cmb_adev.setCurrentIndex(max(0, idx))
-        self._syncing = False
-
     def set_regions(self, regions: list[Region]) -> None:
         self._regions = list(regions)
         self._refresh_summary()
@@ -457,7 +447,7 @@ class QualityPanel(QWidget):
         self._chk_flash.setChecked(profile.flash_border_on_start)
         self._spn_countdown.setValue(profile.countdown_seconds)
 
-        self._set_combo(self._cmb_adev, profile.audio_device)
+        self._set_combo(self._cmb_track_mode, profile.audio_track_mode)
         self._set_combo(self._cmb_asr, profile.audio_sample_rate)
         self._set_combo(self._cmb_ach, profile.audio_channels)
         self._set_combo(self._cmb_abr, profile.audio_bitrate_kbps)
@@ -502,6 +492,11 @@ class QualityPanel(QWidget):
             countdown_seconds=p.countdown_seconds,
             record_system_audio=p.record_system_audio,
             audio_device=p.audio_device,
+            system_audio_volume=p.system_audio_volume,
+            record_mic_audio=p.record_mic_audio,
+            mic_device=p.mic_device,
+            mic_volume=p.mic_volume,
+            audio_track_mode=p.audio_track_mode,
             audio_sample_rate=p.audio_sample_rate,
             audio_channels=p.audio_channels,
             audio_bitrate_kbps=p.audio_bitrate_kbps,
@@ -557,7 +552,12 @@ class QualityPanel(QWidget):
             flash_border_on_start=self._chk_flash.isChecked(),
             countdown_seconds=self._spn_countdown.value(),
             record_system_audio=self._profile.record_system_audio,
-            audio_device=str(self._cmb_adev.currentData()),
+            audio_device=self._profile.audio_device,
+            system_audio_volume=self._profile.system_audio_volume,
+            record_mic_audio=self._profile.record_mic_audio,
+            mic_device=self._profile.mic_device,
+            mic_volume=self._profile.mic_volume,
+            audio_track_mode=str(self._cmb_track_mode.currentData()),
             audio_sample_rate=int(self._cmb_asr.currentData()),
             audio_channels=int(self._cmb_ach.currentData()),
             audio_bitrate_kbps=int(self._cmb_abr.currentData()),

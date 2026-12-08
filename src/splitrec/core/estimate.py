@@ -29,8 +29,11 @@ def estimate_mb_per_minute(regions: list[Region], profile: RecordingProfile) -> 
     codec_factor = {"h264": 1.0, "hevc": 0.72, "av1": 0.58}.get(profile.codec, 1.0)
     video_mb *= codec_factor
 
-    audio_mb = 0.0
-    if profile.record_system_audio:
-        audio_mb = profile.audio_bitrate_kbps * len(enabled) * 60.0 / 8.0 / 1000.0
+    audio_tracks = 0
+    if profile.record_system_audio and profile.record_mic_audio:
+        audio_tracks = 2 if profile.audio_track_mode == "separate" else 1
+    elif profile.record_system_audio or profile.record_mic_audio:
+        audio_tracks = 1
+    audio_mb = audio_tracks * profile.audio_bitrate_kbps * len(enabled) * 60.0 / 8.0 / 1000.0
 
     return round(video_mb + audio_mb, 1)

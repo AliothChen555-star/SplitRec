@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from splitrec.core.encoder_probe import EncoderCapability, ProbeReport
+from splitrec.core.ffmpeg_cmd import AudioTrackSpec
 from splitrec.core.models import MonitorInfo, QualityLevel, RecordingProfile, Region
 from splitrec.engine.base import EngineState, RecordingProgress, SessionConfig
 from splitrec.engine.ffmpeg_engine import FfmpegEngine, find_ffmpeg
@@ -186,3 +187,54 @@ def test_engine_records_simultaneously_across_two_monitors(tmp_path: Path):
         assert (v["width"], v["height"]) == (ew, eh)
         counts.append(int(v["nb_read_frames"]))
     assert len(set(counts)) == 1 and counts[0] == 45
+
+
+@pytest.mark.parametrize(("mode", "expected_audio_streams"), [("mixed", 1), ("separate", 2)])
+def test_engine_dual_audio_mixed_and_separate_modes(
+    tmp_path: Path, mode: str, expected_audio_streams: int
+):
+    ff, fp = _locate_tools()
+    fake_probe = ProbeReport(
+        ffmpeg_version="integration",
+        os_name="Windows",
+        capabilities={"libx264": EncoderCapability("libx264", True, False, 0)},
+    )
+    engine = FfmpegEngine(
+        ffmpeg_path=ff,
+        source_builder=SyntheticCaptureSourceBuilder(duration_sec=1.0),
+        probe_report=fake_probe,
+    )
+    cfg = SessionConfig(
+        monitor=MonitorInfo("mon0", "显示器 1", 1280, 720, 1.0, 0),
+        regions=[
+            Region(0, 0, 640, 360, name="A", index=1),
+            Region(640, 0, 640, 360, name="B", index=2),
+        ],
+        profile=RecordingProfile(
+            level=QualityLevel.STANDARD,
+            record_system_audio=False,
+            record_mic_audio=False,
+            audio_track_mode=mode,
+            container="mp4",
+        ),
+        output_dir=tmp_path,
+    )
+    engine.start(cfg)
+    assert engine.wait_until_recording(timeout=10.0)
+    while engine._proc is not None and engine._proc.poll() is None:
+        time.sleep(0.05)
+
+    sys_wav = _write_test_wav(tmp_path / "sys.wav", seconds=1.0)
+    mic_wav = _write_test_wav(tmp_path / "mic.wav", seconds=1.0)
+    outputs = engine.stop(
+        override_audio_tracks=[
+            AudioTrackSpec(sys_wav, "System Audio", volume_percent=85, offset_sec=0.0),
+            AudioTrackSpec(mic_wav, "Microphone", volume_percent=125, offset_sec=0.02),
+        ]
+    )
+    assert len(outputs) == 2
+    for out in outputs:
+        info = _ffprobe_info(fp, out)
+        a_streams = [s for s in info["streams"] if s["codec_type"] == "audio"]
+        assert len(a_streams) == expected_audio_streams
+        assert all(s["codec_name"] == "aac" for s in a_streams)

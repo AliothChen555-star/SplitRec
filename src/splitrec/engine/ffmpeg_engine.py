@@ -18,13 +18,13 @@ from splitrec.core.encoder_probe import (
     candidates_for_profile,
     probe_encoders,
 )
-from splitrec.core.ffmpeg_cmd import build_recording_command, format_output_stem
+from splitrec.core.ffmpeg_cmd import AudioTrackSpec, build_recording_command, format_output_stem
 from splitrec.core.presets import effective_fps
 from splitrec.engine.base import EngineState, RecordingProgress, SessionConfig
 from splitrec.engine.postprocess import finalize_session
 from splitrec.platform.base import CaptureSourceBuilder
 from splitrec.platform.win.capture_source import WinCaptureSourceBuilder
-from splitrec.platform.win.loopback import WasapiLoopbackRecorder
+from splitrec.platform.win.loopback import MicAudioRecorder, WasapiLoopbackRecorder
 
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
@@ -97,6 +97,8 @@ class FfmpegEngine:
         self._t_video0: float | None = None
         self._audio_recorder: WasapiLoopbackRecorder | None = None
         self._audio_wav_path: Path | None = None
+        self._mic_recorder: MicAudioRecorder | None = None
+        self._mic_wav_path: Path | None = None
         self._threads: list[threading.Thread] = []
         self._last_argv: list[str] = []
 
@@ -193,19 +195,32 @@ class FfmpegEngine:
         )
         self._last_argv = argv
 
-        # Optional system audio loopback (Windows WASAPI via PyAudioWPatch)
+        # Optional system audio loopback + microphone capture (Windows via PyAudioWPatch)
         self._audio_recorder = None
         self._audio_wav_path = None
-        if config.profile.record_system_audio and WasapiLoopbackRecorder.is_available():
-            rec = WasapiLoopbackRecorder(
-                device_name=config.profile.audio_device,
-                sample_rate=config.profile.audio_sample_rate,
-                channels=config.profile.audio_channels,
-            )
-            wav_path = self._session_dir / "_system_audio.wav"
-            if rec.start(wav_path):
-                self._audio_recorder = rec
-                self._audio_wav_path = wav_path
+        self._mic_recorder = None
+        self._mic_wav_path = None
+        if WasapiLoopbackRecorder.is_available():
+            if config.profile.record_system_audio:
+                rec = WasapiLoopbackRecorder(
+                    device_name=config.profile.audio_device,
+                    sample_rate=config.profile.audio_sample_rate,
+                    channels=config.profile.audio_channels,
+                )
+                wav_path = self._session_dir / "_system_audio.wav"
+                if rec.start(wav_path):
+                    self._audio_recorder = rec
+                    self._audio_wav_path = wav_path
+            if config.profile.record_mic_audio:
+                mic = MicAudioRecorder(
+                    device_name=config.profile.mic_device,
+                    sample_rate=config.profile.audio_sample_rate,
+                    channels=config.profile.audio_channels,
+                )
+                mic_wav = self._session_dir / "_mic_audio.wav"
+                if mic.start(mic_wav):
+                    self._mic_recorder = mic
+                    self._mic_wav_path = mic_wav
 
         try:
             self._proc = subprocess.Popen(
@@ -218,6 +233,8 @@ class FfmpegEngine:
         except OSError as exc:
             if self._audio_recorder:
                 self._audio_recorder.stop()
+            if self._mic_recorder:
+                self._mic_recorder.stop()
             self._first_error = str(exc)
             self._set_state(EngineState.ERROR)
             if self._on_error:
@@ -279,6 +296,7 @@ class FfmpegEngine:
         self,
         timeout: float = 10.0,
         override_audio_wav: Path | None = None,
+        override_audio_tracks: list[AudioTrackSpec] | None = None,
     ) -> list[Path]:
         """Gracefully stop FFmpeg with 'q' on stdin, then remux MKVs to final container."""
         if self._proc is None or self._config is None:
@@ -307,14 +325,47 @@ class FfmpegEngine:
             t.join(timeout=3.0)
         self._threads.clear()
 
-        audio_wav: Path | None = override_audio_wav
-        audio_offset = 0.0
+        tracks: list[AudioTrackSpec] = list(override_audio_tracks or [])
         if self._audio_recorder is not None:
-            captured_wav = self._audio_recorder.stop()
-            if audio_wav is None:
-                audio_wav = captured_wav
-            if self._audio_recorder.t_audio0 is not None and self._t_video0 is not None:
-                audio_offset = self._audio_recorder.t_audio0 - self._t_video0
+            sys_wav = self._audio_recorder.stop()
+            if not tracks and override_audio_wav is None and sys_wav is not None:
+                offset = (
+                    (self._audio_recorder.t_audio0 - self._t_video0)
+                    if (self._audio_recorder.t_audio0 is not None and self._t_video0 is not None)
+                    else 0.0
+                )
+                tracks.append(
+                    AudioTrackSpec(
+                        wav_path=sys_wav,
+                        title="System Audio",
+                        volume_percent=self._config.profile.system_audio_volume,
+                        offset_sec=offset,
+                    )
+                )
+        if self._mic_recorder is not None:
+            mic_wav = self._mic_recorder.stop()
+            if not tracks and override_audio_wav is None and mic_wav is not None:
+                offset = (
+                    (self._mic_recorder.t_audio0 - self._t_video0)
+                    if (self._mic_recorder.t_audio0 is not None and self._t_video0 is not None)
+                    else 0.0
+                )
+                tracks.append(
+                    AudioTrackSpec(
+                        wav_path=mic_wav,
+                        title="Microphone",
+                        volume_percent=self._config.profile.mic_volume,
+                        offset_sec=offset,
+                    )
+                )
+        if not tracks and override_audio_wav is not None:
+            tracks.append(
+                AudioTrackSpec(
+                    wav_path=override_audio_wav,
+                    title="System Audio",
+                    volume_percent=self._config.profile.system_audio_volume,
+                )
+            )
 
         self._set_state(EngineState.FINALIZING)
         outputs: list[Path] = []
@@ -323,8 +374,8 @@ class FfmpegEngine:
                 ffmpeg_path=self.ffmpeg_path,
                 mkv_paths=self._mkv_paths,
                 target_container=self._config.profile.container,
-                audio_wav_path=audio_wav,
-                audio_offset_sec=audio_offset,
+                audio_tracks=tracks,
+                audio_track_mode=self._config.profile.audio_track_mode,
                 audio_sample_rate=self._config.profile.audio_sample_rate,
                 audio_channels=self._config.profile.audio_channels,
                 audio_bitrate_kbps=self._config.profile.audio_bitrate_kbps,

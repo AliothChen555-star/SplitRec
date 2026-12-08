@@ -161,6 +161,16 @@ def build_recording_command(
     return argv
 
 
+@dataclass(frozen=True)
+class AudioTrackSpec:
+    """One recorded WAV track ready for AAC encoding / mixing."""
+
+    wav_path: Path
+    title: str
+    volume_percent: int = 100
+    offset_sec: float = 0.0
+
+
 def build_audio_encode_command(
     ffmpeg_path: str,
     wav_path: Path,
@@ -168,9 +178,10 @@ def build_audio_encode_command(
     sample_rate: int = 48000,
     channels: int = 2,
     bitrate_kbps: int = 192,
+    volume_percent: int = 100,
 ) -> list[str]:
-    """Encode captured system audio WAV once into AAC M4A for fast stream-copy into N outputs."""
-    return [
+    """Encode one captured WAV track into AAC M4A with optional volume gain."""
+    argv = [
         ffmpeg_path,
         "-hide_banner",
         "-loglevel",
@@ -178,6 +189,14 @@ def build_audio_encode_command(
         "-y",
         "-i",
         str(wav_path),
+    ]
+    if volume_percent != 100:
+        gain = max(0.0, volume_percent / 100.0)
+        af = f"volume={gain:.2f}"
+        if gain > 1.0:
+            af += ",alimiter=limit=0.98"
+        argv += ["-af", af]
+    argv += [
         "-c:a",
         "aac",
         "-ar",
@@ -188,6 +207,78 @@ def build_audio_encode_command(
         f"{bitrate_kbps}k",
         str(m4a_path),
     ]
+    return argv
+
+
+def build_audio_mix_command(
+    ffmpeg_path: str,
+    tracks: list[AudioTrackSpec],
+    m4a_path: Path,
+    sample_rate: int = 48000,
+    channels: int = 2,
+    bitrate_kbps: int = 192,
+) -> list[str]:
+    """Mix multiple WAV tracks with per-track volume & relative delay into one AAC M4A."""
+    if not tracks:
+        raise ValueError("At least one audio track is required for mixing.")
+    if len(tracks) == 1:
+        t = tracks[0]
+        return build_audio_encode_command(
+            ffmpeg_path=ffmpeg_path,
+            wav_path=t.wav_path,
+            m4a_path=m4a_path,
+            sample_rate=sample_rate,
+            channels=channels,
+            bitrate_kbps=bitrate_kbps,
+            volume_percent=t.volume_percent,
+        )
+
+    argv = [ffmpeg_path, "-hide_banner", "-loglevel", "error", "-y"]
+    min_offset = min(t.offset_sec for t in tracks)
+    filter_parts: list[str] = []
+    mix_labels: list[str] = []
+
+    for i, t in enumerate(tracks):
+        argv += ["-i", str(t.wav_path)]
+        chain: list[str] = []
+        rel_delay_ms = round((t.offset_sec - min_offset) * 1000)
+        if rel_delay_ms >= 5:
+            chain.append(f"adelay={rel_delay_ms}:all=1")
+        gain = max(0.0, t.volume_percent / 100.0)
+        chain.append(f"volume={gain:.2f}")
+        chain.append(f"aresample={sample_rate}")
+        filter_parts.append(f"[{i}:a]{','.join(chain)}[t{i}]")
+        mix_labels.append(f"[t{i}]")
+
+    filter_parts.append(
+        f"{''.join(mix_labels)}amix=inputs={len(tracks)}:duration=longest:normalize=0,"
+        "alimiter=limit=0.98[aout]"
+    )
+    argv += [
+        "-filter_complex",
+        ";".join(filter_parts),
+        "-map",
+        "[aout]",
+        "-c:a",
+        "aac",
+        "-ar",
+        str(sample_rate),
+        "-ac",
+        str(channels),
+        "-b:a",
+        f"{bitrate_kbps}k",
+        str(m4a_path),
+    ]
+    return argv
+
+
+@dataclass(frozen=True)
+class MuxAudioInput:
+    """One pre-encoded AAC track to stream-copy into the final video container."""
+
+    path: Path
+    title: str = ""
+    offset_sec: float = 0.0
 
 
 def build_remux_command(
@@ -196,16 +287,32 @@ def build_remux_command(
     out_path: Path,
     audio_m4a_path: Path | None = None,
     audio_offset_sec: float = 0.0,
+    audio_tracks: list[MuxAudioInput] | None = None,
 ) -> list[str]:
-    """Losslessly remux crash-safe MKV into final MP4/MOV/MKV, optionally muxing pre-encoded AAC."""
+    """Losslessly remux crash-safe MKV into final MP4/MOV/MKV with 0, 1, or multiple AAC tracks."""
+    tracks: list[MuxAudioInput] = list(audio_tracks or [])
+    if not tracks and audio_m4a_path is not None:
+        tracks = [MuxAudioInput(path=audio_m4a_path, offset_sec=audio_offset_sec)]
+
     argv = [ffmpeg_path, "-hide_banner", "-loglevel", "error", "-y", "-i", str(mkv_path)]
-    if audio_m4a_path is not None:
-        if abs(audio_offset_sec) >= 0.005:
-            argv += ["-itsoffset", f"{audio_offset_sec:.3f}"]
-        argv += ["-i", str(audio_m4a_path), "-map", "0:v:0", "-map", "1:a:0", "-shortest"]
+    for tr in tracks:
+        if abs(tr.offset_sec) >= 0.005:
+            argv += ["-itsoffset", f"{tr.offset_sec:.3f}"]
+        argv += ["-i", str(tr.path)]
+
+    if tracks:
+        argv += ["-map", "0:v:0"]
+        for i in range(len(tracks)):
+            argv += ["-map", f"{i + 1}:a:0"]
+        argv += ["-shortest"]
     else:
         argv += ["-map", "0"]
+
     argv += ["-c", "copy"]
+    for i, tr in enumerate(tracks):
+        if tr.title:
+            argv += [f"-metadata:s:a:{i}", f"title={tr.title}"]
+
     if out_path.suffix.lower() in (".mp4", ".mov"):
         argv += ["-movflags", "+faststart"]
     argv.append(str(out_path))

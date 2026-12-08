@@ -96,9 +96,14 @@ class RecordingProfile:
     draw_mouse: bool = True
     flash_border_on_start: bool = True
     countdown_seconds: int = 0
-    # System audio (MVP)
+    # Audio (system loopback + microphone)
     record_system_audio: bool = True
     audio_device: str = "default"
+    system_audio_volume: int = 100  # 0..200 (%)
+    record_mic_audio: bool = False
+    mic_device: str = "default"
+    mic_volume: int = 100  # 0..200 (%)
+    audio_track_mode: str = "mixed"  # mixed | separate
     audio_sample_rate: int = 48000
     audio_channels: int = 2
     audio_bitrate_kbps: int = 192
