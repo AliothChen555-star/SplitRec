@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import queue
+import struct
 import threading
 import time
 import wave
@@ -173,3 +175,93 @@ class WasapiLoopbackRecorder:
         if self.output_path and self.output_path.exists() and self.output_path.stat().st_size > 44:
             return self.output_path
         return None
+
+
+class WasapiLevelMonitor:
+    """Lightweight WASAPI loopback amplitude monitor (0.0..1.0) for the UI level meter."""
+
+    def __init__(self) -> None:
+        self._pa: Any = None
+        self._stream: Any = None
+        self._level: float = 0.0
+        self._last_packet_time: float = 0.0
+        self._active = False
+
+    @property
+    def active(self) -> bool:
+        return self._active
+
+    def start(self, device_name: str = "default") -> bool:
+        self.stop()
+        try:
+            import pyaudiowpatch as pyaudio
+        except ImportError:
+            return False
+
+        pa = pyaudio.PyAudio()
+        try:
+            helper = WasapiLoopbackRecorder(device_name=device_name)
+            dev = helper._pick_device(pa, pyaudio)
+            rate = int(dev["defaultSampleRate"])
+            channels = max(1, min(2, int(dev["maxInputChannels"])))
+
+            def _cb(in_data: bytes, _frames: int, _ti: Any, _st: int):
+                if in_data:
+                    n = len(in_data) // 2
+                    if n > 0:
+                        # Subsample every 4th int16 sample for tiny CPU overhead
+                        samples = struct.unpack(f"<{n}h", in_data)[::4]
+                        rms = math.sqrt(sum(s * s for s in samples) / max(1, len(samples)))
+                        norm = min(1.0, (rms / 32768.0) * 4.2)
+                        # Fast attack, smooth decay
+                        self._level = max(norm, self._level * 0.65)
+                        self._last_packet_time = time.perf_counter()
+                return (None, pyaudio.paContinue)
+
+            self._stream = pa.open(
+                format=pyaudio.paInt16,
+                channels=channels,
+                rate=rate,
+                input=True,
+                input_device_index=dev["index"],
+                frames_per_buffer=1024,
+                stream_callback=_cb,
+            )
+            self._pa = pa
+            self._active = True
+            self._level = 0.0
+            self._last_packet_time = time.perf_counter()
+            self._stream.start_stream()
+            return True
+        except Exception:  # noqa: BLE001
+            with contextlib.suppress(OSError):
+                pa.terminate()
+            self._pa = None
+            self._stream = None
+            self._active = False
+            return False
+
+    def read_level(self) -> float:
+        """Return current smoothed amplitude in [0.0, 1.0], decaying during WASAPI silence."""
+        if not self._active:
+            return 0.0
+        dt = time.perf_counter() - self._last_packet_time
+        if dt > 0.08:
+            # WASAPI stops callbacks when silent; decay smoothly to 0.
+            self._level *= max(0.0, 1.0 - dt * 4.5)
+            if self._level < 0.01:
+                self._level = 0.0
+        return max(0.0, min(1.0, self._level))
+
+    def stop(self) -> None:
+        self._active = False
+        self._level = 0.0
+        if self._stream is not None:
+            with contextlib.suppress(OSError):
+                self._stream.stop_stream()
+                self._stream.close()
+            self._stream = None
+        if self._pa is not None:
+            with contextlib.suppress(OSError):
+                self._pa.terminate()
+            self._pa = None

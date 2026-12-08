@@ -64,3 +64,48 @@ class ToggleSwitch(QAbstractButton):
         p.setBrush(thumb)
         p.drawEllipse(QRectF(thumb_x, thumb_y, thumb_d, thumb_d))
         p.end()
+
+
+class AudioLevelMeter(QWidget):
+    """Minimal segmented audio level bar (white bars, subtle red peak)."""
+
+    def __init__(self, bars: int = 10, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("audio_level_meter")
+        self._bars = max(4, bars)
+        self._level: float = 0.0
+        self._enabled_visual: bool = True
+        self.setFixedSize(self._bars * 6 + (self._bars - 1) * 2, 16)
+
+    def level(self) -> float:
+        return self._level
+
+    def set_level(self, value: float) -> None:
+        clamped = max(0.0, min(1.0, float(value)))
+        if abs(clamped - self._level) > 0.005:
+            self._level = clamped
+            self.update()
+
+    def set_active(self, active: bool) -> None:
+        self._enabled_visual = active
+        if not active:
+            self._level = 0.0
+        self.update()
+
+    def paintEvent(self, _event) -> None:  # type: ignore[override]
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        lit = round(self._level * self._bars) if self._enabled_visual else 0
+        bar_w = 5.0
+        gap = 3.0
+        h = float(self.height() - 2)
+        for i in range(self._bars):
+            x = i * (bar_w + gap)
+            if i < lit:
+                color = QColor("#E53935") if i >= self._bars - 2 else QColor("#FFFFFF")
+            else:
+                color = QColor("#2A2A2E" if self._enabled_visual else "#1D1D20")
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(color)
+            p.drawRoundedRect(QRectF(x, 1.0, bar_w, h), 1.5, 1.5)
+        p.end()

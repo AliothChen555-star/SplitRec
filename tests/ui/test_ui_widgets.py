@@ -19,7 +19,7 @@ from splitrec.ui.main_window import MainWindow
 from splitrec.ui.mini_bar import MiniBar
 from splitrec.ui.preview_widget import PreviewWidget
 from splitrec.ui.region_overlay import RegionOverlay
-from splitrec.ui.widgets import ToggleSwitch
+from splitrec.ui.widgets import AudioLevelMeter, ToggleSwitch
 
 
 class FakeScreen:
@@ -195,11 +195,17 @@ def test_multi_monitor_regions_coexist_and_window_height_stays_stable(qtbot, tmp
     hint = win.findChild(QLabel, "record_hint")
     assert hint is not None and "2 屏共 4 个区域" in hint.text()
 
-    # Toggle system sound ToggleSwitch
+    # Toggle system sound ToggleSwitch + AudioLevelMeter
     sw = win.findChild(ToggleSwitch, "system_sound_toggle")
+    meter = win.findChild(AudioLevelMeter, "audio_level_meter")
     assert sw is not None and sw.isChecked()
+    assert meter is not None
+    meter.set_level(0.75)
+    assert meter.level() == 0.75
+    meter.grab()
     qtbot.mouseClick(sw, Qt.MouseButton.LeftButton)
     assert not sw.isChecked()
+    assert meter.level() == 0.0
     assert win._quality.profile().record_system_audio is False
 
     # Open Advanced Settings and click through all 5 tabs -> window height MUST NOT stretch!
